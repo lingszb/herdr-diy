@@ -1,5 +1,5 @@
 .tmp/
 .worktrees/
 
-mods/*/gpui-kit.d.ts
-mods/*/jsconfig.json
+mods/**/gpui-kit.d.ts
+mods/**/jsconfig.json

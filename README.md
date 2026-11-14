@@ -1,4 +1,13 @@
-# Herdr Files：彩色图标与 Markdown
+# Herdr DIY
+当前唯一自定义 layout 为 **Herdr-DIY**（标题 Herdr DIY）：左侧为 Better Sidebar 3.3.0，右侧 Files 为彩色图标 + Markdown，Changes 保持原版，等待下一步增强。
+
+- [侧栏安装与验证](docs/sidebar-validation.md)
+- [右侧 Git 增强准备](docs/right-git-plan.md)
+- [Better Sidebar 上游来源](vendor/better-sidebar/UPSTREAM.md)
+
+首次部署 Files 后，安装左侧：`pwsh -NoProfile -File .\scripts\install-sidebar.ps1`。脚本会在当前 Herdr-DIY 上更新对应侧栏引用并备份旧布局，不再额外创建另一个自定义布局；同名 mod 存在时拒绝覆盖。
+
+以下为 Files mod 的说明。
 
 一个合并后的原生 Files mod，不需要另外安装两个上游 mod。
 
@@ -19,7 +28,7 @@
 pwsh -NoProfile -File .\scripts\install.ps1
 ```
 
-脚本先检查 mod，再安装为独立目录，克隆当前 layout 为 `main-files-icons-markdown`，仅把现有 `id: files` / `content.mod: files` 替换为合并 mod。沿用原来的 Files 按钮、panel stack 和 Changes 面板。存在目标时拒绝覆盖。自定义 layout 不会自动同步 Herdr 后续的内置布局更新。
+脚本先检查 mod，再安装为独立目录，克隆当前 layout 为 `Herdr-DIY`，仅把现有 `id: files` / `content.mod: files` 替换为合并 mod。沿用原来的 Files 按钮、panel stack 和 Changes 面板。存在目标时拒绝覆盖。自定义 layout 不会自动同步 Herdr 后续的内置布局更新。
 
 安装位置：`~/.config/herdr-app/mods/files-icons-markdown/`；`HERDR_APP_HOME` 可指定其他 app home。
 

@@ -6,7 +6,7 @@ $repo = Split-Path $PSScriptRoot -Parent
 $appHome = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $env:USERPROFILE '.config/herdr-app' }
 $name = 'files-icons-markdown'
 $target = Join-Path $appHome "mods/$name"
-$layoutName = 'main-files-icons-markdown'
+$layoutName = 'Herdr-DIY'
 $layoutPath = Join-Path $appHome "layouts/$layoutName.json"
 if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $layoutPath)) {
     throw "Target already exists; refusing to overwrite: $target or $layoutPath"
@@ -21,6 +21,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Installed mod check failed' }
 & herdr-app do layout.clone (@{ name = $status.layout; as = $layoutName } | ConvertTo-Json -Compress) 2>&1 | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Layout clone failed' }
 $layout = Get-Content -LiteralPath $layoutPath -Raw | ConvertFrom-Json -AsHashtable
+$layout.title = 'Herdr DIY'
 $script:replaced = 0
 function Set-FilesMod($value) {
     if ($value -is [System.Collections.IDictionary]) {
