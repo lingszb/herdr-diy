@@ -55,3 +55,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Mod check failed' }
 ```
 
 本机结果与范围见 [VALIDATION.md](VALIDATION.md)。
+
+## 增强 Git
+
+唯一自定义 layout 为 `Herdr-DIY`（标题 Herdr DIY）。左侧使用 Better Sidebar，右侧 Changes 使用 Better Changes；点击右侧顶部 **Git & PR ↗** 打开宽浮层，浏览 Graph / Refs / Pull requests / Config。支持分支、标签、stash、reflog、fetch/pull/push，以及 PR 检查、文件 diff、转就绪、关闭与合并。写操作保留上游的二次确认和远端 head 校验。
+
+已安装实例可直接使用。对已安装 Files + Better Sidebar 的原始 Changes 布局，运行 `pwsh -NoProfile -File .\scripts\install-git.ps1`；脚本备份并修改现有 layout，不创建第二个自定义 layout，存在同名 mod 或定制 Changes 时拒绝覆盖。
+
+来源与本地补丁见 [UPSTREAM.md](docs/git/UPSTREAM.md)，真实 GitHub 测试与验证边界见 [Git 验收](docs/git/VALIDATION.md)。

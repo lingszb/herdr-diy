@@ -1,0 +1,668 @@
+// The Refs tab of the Git Panel mod: local branches (upstream, ahead/behind, merged), tags, stashes
+// and the reflog. The lists are read-only; the only writes here are the branch and stash actions of
+// ADR-007 (rename and delete a branch, stash push, apply, pop and drop) and the branch Switch of the
+// branch menu, all run through the view's op(). A tag, a reflog entry or a branch can be shown in the
+// Graph tab (read-only). A stash can be opened to see its files and
+// diff in the commit detail panel (detail.js). Functions take the GitPanel view as `v` and keep their state on it under
+// the `refs*` names.
+import { div } from "gpui-kit";
+import { v_flex, h_flex, InputState, Scrollbar, v_virtual_list } from "gpui-base";
+import { exec } from "herdr";
+import { READ, ROW, alpha, guarded } from "./shared.js";
+import { switchBranch } from "./ops.js";
+
+export const SECTIONS = [
+  ["branches", "Branches"],
+  ["tags", "Tags"],
+  ["stashes", "Stashes"],
+  ["reflog", "Reflog"],
+];
+const SECTION_ICON = { branches: "branch", tags: "tag", stashes: "archive", reflog: "history" };
+const NOUN = {
+  branches: ["branch", "branches"],
+  tags: ["tag", "tags"],
+  stashes: ["stash", "stashes"],
+  reflog: ["entry", "entries"],
+};
+const EMPTY = {
+  branches: "No branches",
+  tags: "No tags",
+  stashes: "No stashes",
+  reflog: "No reflog entries",
+};
+// for-each-ref understands `%1f` (not `%x1f`, which is for `log`-style formats) as a unit separator.
+const BRANCH_FORMAT =
+  "%(HEAD)%1f%(refname:lstrip=2)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:relative)%1f%(objectname)%1f%(contents:subject)";
+// %(*objectname) is the commit an annotated tag points at (empty for a lightweight tag, whose %(objectname) is the commit).
+const TAG_FORMAT =
+  "%(refname:short)%1f%(objecttype)%1f%(creatordate:relative)%1f%(contents:subject)%1f%(objectname)%1f%(*objectname)";
+
+const lines = (text) => text.split("\n").filter(Boolean);
+
+// A branch or tag name the mod is willing to hand to git: no leading `-` or `.` (it would read as an
+// option or a hidden ref) and none of the shapes git rejects outright. `git check-ref-format` still
+// has the last word before any write.
+export function validRefName(name) {
+  return (
+    /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/.test(name) &&
+    !name.includes("..") &&
+    !name.endsWith("/") &&
+    !name.endsWith(".") &&
+    !name.endsWith(".lock")
+  );
+}
+export const NAME_HELP =
+  "Type a valid name first: letters, digits, . _ / - (not starting with - or ., not ending with . / or .lock)";
+
+/**
+ * Parses `for-each-ref refs/heads` output in BRANCH_FORMAT. `merged` holds the names that are
+ * reachable from HEAD. `upstream:track` is `[ahead 2, behind 1]`, `[gone]`, or empty.
+ * @param {string} text
+ * @param {Set<string>} merged
+ */
+export function parseBranches(text, merged) {
+  return lines(text).map((line) => {
+    const [head, name, upstream, track, when, hash, subject] = line.split("\x1f");
+    const ahead = /ahead (\d+)/.exec(track ?? ""),
+      behind = /behind (\d+)/.exec(track ?? "");
+    return {
+      name,
+      current: head === "*",
+      upstream: upstream ?? "",
+      gone: track === "[gone]",
+      ahead: ahead ? Number(ahead[1]) : 0,
+      behind: behind ? Number(behind[1]) : 0,
+      when: when ?? "",
+      hash: hash ?? "",
+      short: (hash ?? "").slice(0, 7),
+      subject: subject ?? "",
+      merged: merged.has(name),
+    };
+  });
+}
+
+/** Parses `for-each-ref refs/tags` output in TAG_FORMAT; an annotated tag has object type `tag`. */
+export function parseTags(text) {
+  return lines(text).map((line) => {
+    const [name, type, when, subject, hash, peeled] = line.split("\x1f");
+    return {
+      name,
+      annotated: type === "tag",
+      when: when ?? "",
+      subject: subject ?? "",
+      hash: peeled || hash || "",
+      short: (peeled || hash || "").slice(0, 7),
+    };
+  });
+}
+
+/** Parses `stash list --format=%gd%x1f%H%x1f%cr%x1f%gs`. */
+export function parseStashes(text) {
+  return lines(text).map((line) => {
+    const [ref, hash, when, message] = line.split("\x1f");
+    return { ref, hash, short: (hash ?? "").slice(0, 7), when: when ?? "", message: message ?? "" };
+  });
+}
+
+/** Parses `reflog --format=%H%x1f%gd%x1f%gs%x1f%cr`. */
+export function parseReflog(text) {
+  return lines(text).map((line) => {
+    const [hash, ref, message, when] = line.split("\x1f");
+    return { ref, hash: hash ?? "", short: (hash ?? "").slice(0, 7), message: message ?? "", when: when ?? "" };
+  });
+}
+
+// The two-click key of a branch delete names the branch and its commit: two branches can point at one
+// commit, and arming one must never let a single click delete the other.
+// An unmerged branch (`-D`) has its own key, so a merged-branch arm can never carry over to it.
+const delKey = (b) => `del:${b.hash}:${b.name}${b.merged ? "" : ":force"}`;
+
+// Opens (or closes) a branch's bar. A pending delete and a typed new name belong to the branch that was open.
+function toggleBranch(v, name, cx) {
+  if (v.refsBranch === name) name = null;
+  v.refsBranch = name;
+  if (v.armed?.startsWith("del:")) v.armed = null;
+  v.branchName.set_value("");
+  cx.notify();
+}
+
+export function resetRefs(v) {
+  v.refs = { branches: [], tags: [], stashes: [], reflog: [] };
+  v.refsError = null;
+  v.refsSig = null;
+  /** @type {string | null} the branch open under Branches (its rename and delete bar) */
+  v.refsBranch = null;
+  /** @type {string | null} the stash entry (`stash@{n}`) open under Stashes; two entries can hold the same commit */
+  v.refsStash = null;
+}
+
+export function initRefs(v) {
+  v.refsSection = "branches";
+  v.refsLoading = false;
+  v.stashMsg = InputState.new({ placeholder: "Stash message (optional)" });
+  v.branchName = InputState.new({ placeholder: "New branch name" });
+  resetRefs(v);
+}
+
+export function setRefsSection(v, section, cx) {
+  if (v.refsSection === section) return;
+  v.refsSection = section;
+  // A stash is the only commit that can be open here, and only under Stashes; a branch only under Branches.
+  if (v.sel) v.clearSel();
+  v.refsBranch = null;
+  if (v.armed?.startsWith("del:")) v.armed = null;
+  cx.notify();
+}
+
+// Re-reads the lists; the view is only repainted when the output changed.
+export function loadRefs(v, cx, force = false) {
+  // refsLoading holds the context being read, so a repo switch is not held up by a stale read.
+  if (v.refsLoading === (v.context ?? null) || !v.root) return;
+  const context = v.context,
+    root = v.root,
+    on = v.on;
+  v.refsLoading = context;
+  cx.spawn(async (cx) => {
+    let changed = false;
+    try {
+      const git = (args) => exec("git", [...READ, ...args], { cwd: root, on, timeout: 30000 });
+      const [branches, merged, tags, stashes, reflog] = await Promise.all([
+        git(["for-each-ref", "--sort=-committerdate", `--format=${BRANCH_FORMAT}`, "refs/heads"]),
+        git(["for-each-ref", "--merged", "HEAD", "--format=%(refname:lstrip=2)", "refs/heads"]),
+        git(["for-each-ref", "--sort=-creatordate", `--format=${TAG_FORMAT}`, "refs/tags"]),
+        git(["stash", "list", "-n", "100", "--format=%gd%x1f%H%x1f%cr%x1f%gs"]),
+        git(["reflog", "-n", "100", "--format=%H%x1f%gd%x1f%gs%x1f%cr"]),
+      ]);
+      if (v.context !== context) return;
+      // Without any commit `merged` and `reflog` fail; that is an empty list, not an error. Only the
+      // branch and tag reads must succeed.
+      for (const r of [branches, tags])
+        if (r.code !== 0)
+          throw new Error(r.stderr.trim().split("\n").slice(-3).join("\n") || `git exited with ${r.code}`);
+      const sig = [branches, merged, tags, stashes, reflog].map((r) => (r.code === 0 ? r.stdout : "")).join("\0");
+      if (force || sig !== v.refsSig || v.refsError) {
+        v.refs = {
+          branches: parseBranches(branches.stdout, new Set(lines(merged.code === 0 ? merged.stdout : ""))),
+          tags: parseTags(tags.stdout),
+          stashes: stashes.code === 0 ? parseStashes(stashes.stdout) : [],
+          reflog: reflog.code === 0 ? parseReflog(reflog.stdout) : [],
+        };
+        v.refsSig = sig;
+        v.refsError = null;
+        changed = true;
+        // An open branch or stash that no longer exists would show a stale bar or diff.
+        if (v.refsBranch && !v.refs.branches.some((b) => b.name === v.refsBranch)) v.refsBranch = null;
+        if (v.sel && v.tab === "refs") {
+          // The open entry may have moved to another index (a stash was pushed or dropped): follow its commit.
+          const same = v.refs.stashes.find((s) => s.ref === v.refsStash && s.hash === v.sel);
+          const moved = same ?? v.refs.stashes.find((s) => s.hash === v.sel);
+          if (moved) v.refsStash = moved.ref;
+          else v.clearSel();
+        }
+      }
+    } catch (e) {
+      if (v.context === context) {
+        resetRefs(v);
+        if (v.sel && v.tab === "refs") v.clearSel();
+        v.refsError = String(e?.message ?? e);
+        changed = true;
+      }
+    } finally {
+      if (v.refsLoading === context) v.refsLoading = false;
+      if (changed) cx.notify();
+    }
+  });
+}
+
+const HASH = /^[0-9a-f]{40,64}$/,
+  STASH_REF = /^stash@\{\d+\}$/;
+
+// `git stash push --include-untracked [-m <msg>]`: moves the changes (untracked files too) into a
+// new stash entry. Nothing is lost: Apply or Pop brings them back.
+function stashChanges(v, cx) {
+  const block = v.writeBlock();
+  if (block) return v.refuse(block, cx);
+  if (v.work?.changed === 0) return v.refuse("Nothing to stash: the working tree is clean", cx);
+  const msg = v.stashMsg.value().trim();
+  v.op("Stash changes", ["stash", "push", "--include-untracked", ...(msg ? ["-m", msg] : [])], cx, "git", {
+    done: (r) => {
+      // Git exits 0 when it found nothing it can stash (e.g. only an unstashable submodule change).
+      if (/No local changes to save/.test(`${r.stdout}\n${r.stderr}`))
+        v.note = { ok: false, text: "Nothing was stashed: git found no local changes to save" };
+      else v.stashMsg.set_value("");
+    },
+  });
+}
+
+// `git stash apply <hash>`: the stash is named by its commit, so a list that shifted since it was
+// read cannot make this apply another one. The stash entry stays; git refuses to overwrite local changes.
+function applyStash(v, s, cx) {
+  const block = v.writeBlock();
+  if (block) return v.refuse(block, cx);
+  if (!HASH.test(s.hash)) return;
+  v.op(`Apply ${s.ref}`, ["stash", "apply", s.hash], cx);
+}
+
+// The two-click key of Pop and Drop names the entry and its commit, so arming one never arms another
+// (two entries can hold the same commit).
+const stashKey = (verb, s) => `${verb}:${s.ref}:${s.hash}`;
+
+// Pop and Drop remove a stash entry: two clicks, and only while that entry is still the stash that was
+// clicked (its index can shift when another stash is pushed or dropped). The success note stays until
+// dismissed and carries `git stash store <hash>`, which puts the entry back.
+function removeStash(v, s, cx, verb) {
+  const block = v.writeBlock();
+  if (block) return v.refuse(block, cx);
+  if (!HASH.test(s.hash) || !STASH_REF.test(s.ref)) return;
+  if (!v.confirm(stashKey(verb, s), cx)) return;
+  v.op(`${verb === "pop" ? "Pop" : "Drop"} ${s.ref}`, ["stash", verb, s.ref], cx, "git", {
+    check: async (run) => {
+      const r = await run(["rev-parse", "--verify", "--quiet", s.ref]);
+      return r.code === 0 && r.stdout.trim() === s.hash
+        ? null
+        : `${s.ref} is no longer the stash you picked: reload and pick it again`;
+    },
+    ok: `${verb === "pop" ? "Popped" : "Dropped"} ${s.ref}. To bring the entry back: git stash store ${s.hash}`,
+    keep: true,
+  });
+}
+
+// `git branch -m -- <old> <new>`: lowercase -m refuses to overwrite an existing branch. The new name
+// is checked like any other (validRefName, then `git check-ref-format`).
+function renameBranch(v, b, cx) {
+  const block = v.writeBlock();
+  if (block) return v.refuse(block, cx);
+  const name = v.branchName.value().trim();
+  if (!validRefName(name)) return v.refuse(NAME_HELP, cx);
+  if (name === b.name) return v.refuse(`${b.name} already has that name`, cx);
+  v.op(`Rename ${b.name}`, ["branch", "-m", "--", b.name, name], cx, "git", {
+    check: async (run) =>
+      (await run(["check-ref-format", `refs/heads/${name}`])).code === 0
+        ? null
+        : `"${name}" is not a valid branch name`,
+    ok: `Renamed ${b.name} to ${name}`,
+    done: () => {
+      v.branchName.set_value("");
+      v.refsBranch = name;
+    },
+  });
+}
+
+// `git branch -d -- <name>` for a branch merged into HEAD, `-D` for one that is not (its commits then
+// stay only in the reflog). Never the current one, two clicks, and only while it still points where
+// the list said. The success note keeps the hash and the command that recreates the branch.
+function deleteBranch(v, b, cx) {
+  const block = v.writeBlock();
+  if (block) return v.refuse(block, cx);
+  if (b.current || !HASH.test(b.hash)) return;
+  if (!v.confirm(delKey(b), cx)) return;
+  v.op(`Delete ${b.name}`, ["branch", b.merged ? "-d" : "-D", "--", b.name], cx, "git", {
+    check: async (run) => {
+      const r = await run(["rev-parse", "--verify", "--quiet", `refs/heads/${b.name}`]);
+      return r.code === 0 && r.stdout.trim() === b.hash
+        ? null
+        : `${b.name} has moved since the list was read: reload and pick it again`;
+    },
+    ok: `Deleted ${b.merged ? "" : "unmerged "}branch ${b.name} (was ${b.hash}). To restore it: git branch ${b.name} ${b.hash}`,
+    keep: true,
+    done: () => {
+      v.refsBranch = null;
+    },
+  });
+}
+
+// Read-only: opens the Graph tab with the commit selected and centered (or the not-in-loaded-graph note).
+function showInGraph(v, hash, cx) {
+  if (!HASH.test(hash)) return;
+  v.setTab("graph", cx);
+  v.jumpTo(hash, cx);
+}
+
+// Header controls while this tab shows: the four lists with their counts, the stash controls under
+// Stashes, and a reload.
+export function refsToolbar(v, t) {
+  return [
+    ...SECTIONS.map(([id, label]) =>
+      v.button(
+        `gg-refs-${id}`,
+        v.refs[id].length ? `${label} ${v.refs[id].length}` : label,
+        (cx) => setRefsSection(v, id, cx),
+        t,
+        { tone: v.refsSection === id ? t.accent : null, icon: SECTION_ICON[id] },
+      ),
+    ),
+    div().flex_1(),
+    ...(v.refsSection === "stashes"
+      ? [
+          v.field("gg-stash-msg", v.stashMsg, t).w(220),
+          v.button("gg-stash-push", "Stash changes", (cx) => stashChanges(v, cx), t, {
+            disabled: !v.root || Boolean(v.busy) || v.work?.changed === 0,
+            icon: "archive",
+          }),
+        ]
+      : []),
+    v.button(
+      "gg-refs-reload",
+      "Reload",
+      (cx) => {
+        v.refsSig = null;
+        loadRefs(v, cx, true);
+      },
+      t,
+      { disabled: Boolean(v.refsLoading) || !v.root, icon: "reload" },
+    ),
+  ];
+}
+
+const cell = (width, t, text, color, mono) =>
+  div()
+    .w(width)
+    .flex_none()
+    .truncate()
+    .text_size(12)
+    .when(Boolean(mono), (e) => e.font_family(mono))
+    .text_color(color ?? t.dim)
+    .child(text);
+
+const rowBase = () => h_flex().w_full().h(ROW).flex_none().px(14).gap(10).items_center();
+
+function branchRow(v, b, t, mono) {
+  const picked = v.refsBranch === b.name;
+  return rowBase()
+    .cursor_pointer()
+    .border_l(2)
+    .border_color(picked ? t.accent : alpha(t.accent, "00"))
+    .when(b.current, (e) => e.bg(alpha(t.accent, "18")))
+    .when(picked, (e) => e.bg(t.selected))
+    .hover((s) => s.bg(t.hover))
+    .child(
+      div()
+        .w(14)
+        .flex_none()
+        .text_color(t.accent)
+        .child(b.current ? "●" : ""),
+    )
+    .child(
+      div()
+        .w(v.wide ? 220 : 150)
+        .flex_none()
+        .truncate()
+        .font_family(mono)
+        .text_size(13)
+        .text_color(t.foreground)
+        .when(b.current, (e) => e.font_semibold())
+        .child(b.name),
+    )
+    .child(
+      h_flex()
+        .w(v.wide ? 250 : 140)
+        .flex_none()
+        .gap(6)
+        .items_center()
+        .child(
+          div()
+            .min_w(0)
+            .truncate()
+            .text_size(12)
+            .text_color(b.upstream ? t.muted : t.dim)
+            .child(b.upstream || "no upstream"),
+        )
+        .when(b.gone, (e) => e.child(v.pill("gone", t.ansi1).h(18).px(5).text_size(11)))
+        .when(b.ahead > 0, (e) => e.child(v.pill(`↑${b.ahead}`, t.ansi2).h(18).px(5).text_size(11)))
+        .when(b.behind > 0, (e) => e.child(v.pill(`↓${b.behind}`, t.ansi3).h(18).px(5).text_size(11))),
+    )
+    .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(b.subject))
+    .when(b.merged && !b.current, (e) => e.child(v.pill("merged", t.ansi5).h(18).px(5).text_size(11)))
+    .when(v.wide, (e) => e.child(cell(60, t, b.short, null, mono)).child(cell(105, t, b.when)));
+}
+
+function tagRow(v, g, t, mono) {
+  return rowBase()
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover))
+    .child(
+      div()
+        .w(v.wide ? 220 : 150)
+        .flex_none()
+        .truncate()
+        .font_family(mono)
+        .text_size(13)
+        .text_color(t.ansi3)
+        .child(g.name),
+    )
+    .child(
+      div()
+        .w(78)
+        .flex_none()
+        .child(g.annotated ? v.pill("annotated", t.ansi5).h(18).px(5).text_size(11) : div()),
+    )
+    .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(g.subject))
+    .when(v.wide, (e) => e.child(cell(60, t, g.short, null, mono)).child(cell(105, t, g.when)));
+}
+
+function stashRow(v, s, t, mono) {
+  const picked = v.sel === s.hash && v.refsStash === s.ref;
+  return rowBase()
+    .cursor_pointer()
+    .border_l(2)
+    .border_color(picked ? t.accent : alpha(t.accent, "00"))
+    .when(picked, (e) => e.bg(t.selected))
+    .hover((s2) => s2.bg(t.hover))
+    .child(cell(90, t, s.ref, t.accent, mono))
+    .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(s.message))
+    .when(v.wide, (e) => e.child(cell(60, t, s.short, null, mono)))
+    .child(cell(105, t, s.when));
+}
+
+function reflogRow(v, r, t, mono) {
+  return rowBase()
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover))
+    .child(cell(90, t, r.ref, t.dim, mono))
+    .child(cell(60, t, r.short, t.dim, mono))
+    .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(r.message))
+    .child(cell(105, t, r.when));
+}
+
+const RENDER = { branches: branchRow, tags: tagRow, stashes: stashRow, reflog: reflogRow };
+
+// Actions on the open stash, between the list and its diff.
+function stashBar(v, t, mono, s) {
+  const pop = v.armed === stashKey("pop", s),
+    drop = v.armed === stashKey("drop", s);
+  return h_flex()
+    .h(44)
+    .flex_none()
+    .px(14)
+    .gap(8)
+    .items_center()
+    .border_t(1)
+    .border_color(t.border)
+    .child(div().flex_none().font_family(mono).text_size(12).text_color(t.accent).child(s.ref))
+    .child(
+      div()
+        .flex_1()
+        .min_w(0)
+        .truncate()
+        .text_size(12)
+        .text_color(t.dim)
+        .child("Apply keeps it · Pop applies and removes it · Drop removes it"),
+    )
+    .child(
+      v.small(
+        "gg-stash-apply",
+        "Apply",
+        guarded(v, (cx) => applyStash(v, s, cx)),
+        t,
+        null,
+        { icon: "check" },
+      ),
+    )
+    .child(
+      v.small(
+        "gg-stash-pop",
+        pop ? "Click again to pop" : "Pop",
+        guarded(v, (cx) => removeStash(v, s, cx, "pop")),
+        t,
+        pop ? t.ansi1 : null,
+        { icon: "restore" },
+      ),
+    )
+    .child(
+      v.small(
+        "gg-stash-drop",
+        drop ? "Click again to drop" : "Drop",
+        guarded(v, (cx) => removeStash(v, s, cx, "drop")),
+        t,
+        drop ? t.ansi1 : null,
+        { icon: "trash" },
+      ),
+    );
+}
+
+// Actions on the open branch, under the list: show it in the graph, switch to it, rename it, or delete it.
+function branchBar(v, t, mono, b) {
+  const del = v.armed === delKey(b);
+  return h_flex()
+    .h(44)
+    .flex_none()
+    .px(14)
+    .gap(8)
+    .items_center()
+    .border_t(1)
+    .border_color(t.border)
+    .child(div().flex_none().max_w(260).truncate().font_family(mono).text_size(12).text_color(t.accent).child(b.name))
+    .child(v.field("gg-branch-new", v.branchName, t).w(200))
+    .child(
+      v.small(
+        "gg-branch-rename",
+        "Rename",
+        guarded(v, (cx) => renameBranch(v, b, cx)),
+        t,
+        null,
+        { icon: "rename" },
+      ),
+    )
+    .child(div().flex_1())
+    .child(
+      v.small(
+        "gg-branch-graph",
+        "Show in graph",
+        guarded(v, (cx) => showInGraph(v, b.hash, cx)),
+        t,
+        null,
+        { icon: "graph" },
+      ),
+    )
+    .when(!b.current, (e) =>
+      e.child(
+        v.small(
+          "gg-branch-switch",
+          "Switch",
+          guarded(v, (cx) => switchBranch(v, b.name, cx)),
+          t,
+          null,
+          { icon: "checkout" },
+        ),
+      ),
+    )
+    .when(!b.current, (e) =>
+      e.child(
+        v.small(
+          "gg-branch-delete",
+          del
+            ? b.merged
+              ? "Click again to delete"
+              : "Click again to delete unmerged"
+            : b.merged
+              ? "Delete (merged)"
+              : "Delete (unmerged)",
+          guarded(v, (cx) => deleteBranch(v, b, cx)),
+          t,
+          del ? t.ansi1 : null,
+          { icon: "trash" },
+        ),
+      ),
+    );
+}
+
+export function refsPanel(v, t, mono) {
+  const section = v.refsSection,
+    items = v.refs[section];
+  const empty =
+    v.refsError ?? (!v.root ? "Not a git repository" : v.refsLoading && !items.length ? "Loading…" : EMPTY[section]);
+  const open = section === "stashes" && v.sel ? items.find((s) => s.ref === v.refsStash && s.hash === v.sel) : null;
+  const openBranch = section === "branches" && v.refsBranch ? items.find((b) => b.name === v.refsBranch) : null;
+  // Two stash entries can hold the same commit (`git stash store`), so a stash is keyed by its entry, `stash@{n}`.
+  // A branch is keyed by its (unique) name.
+  const key =
+    section === "stashes" ? (i) => items[i].ref : section === "branches" ? (i) => items[i].name : (i) => String(i);
+  const list = v_virtual_list(`gg-refs-list-${section}`, items.length, ROW, key, (range) =>
+    items.slice(range.start, range.end).map((x) => RENDER[section](v, x, t, mono)),
+  ).size_full();
+  return v_flex()
+    .flex_1()
+    .min_h(0)
+    .child(
+      div()
+        .flex_1()
+        .min_h(0)
+        .relative()
+        // No handlers inside the renderer: a stash or a branch opens through the list's on_item_click.
+        .child(
+          section === "stashes"
+            ? list.on_item_click((ref, cx) => {
+                const hash = items.find((s) => s.ref === ref)?.hash;
+                if (!hash || v.blocked()) return;
+                // Another entry that holds the open commit: move to it instead of closing the panel.
+                if (v.sel === hash && v.refsStash !== ref) {
+                  v.refsStash = ref;
+                  if (v.armed && /^(pop|drop):/.test(v.armed)) v.armed = null;
+                  cx.notify();
+                  return;
+                }
+                v.select(hash, cx);
+                v.refsStash = v.sel === hash ? ref : null;
+              })
+            : section === "branches"
+              ? list.on_item_click((name, cx) => {
+                  if (!v.blocked()) toggleBranch(v, name, cx);
+                })
+              : section === "tags" || section === "reflog"
+                ? list.on_item_click((i, cx) => {
+                    const hash = items[Number(i)]?.hash;
+                    if (hash && !v.blocked()) showInGraph(v, hash, cx);
+                  })
+                : list,
+        )
+        .child(Scrollbar.vertical(`gg-refs-list-${section}`).viewport_from_layout().absolute().inset_0())
+        .when(!items.length, (e) => e.child(v.emptyState(empty, v.refsError ? t.ansi1 : t.dim, t))),
+    )
+    .child(
+      h_flex()
+        .h(34)
+        .flex_none()
+        .px(14)
+        .items_center()
+        .border_t(1)
+        .border_color(t.border)
+        .text_size(12)
+        .text_color(t.dim)
+        .child(
+          `${items.length} ${NOUN[section][items.length === 1 ? 0 : 1]}${
+            section === "stashes"
+              ? " · click one to see its changes"
+              : section === "branches"
+                ? " · click one to switch, rename or delete it"
+                : section === "reflog"
+                  ? " · most recent 100 · click one to show it in the graph"
+                  : " · click one to show it in the graph"
+          }`,
+        ),
+    )
+    .when(Boolean(openBranch), (e) => e.child(branchBar(v, t, mono, openBranch)))
+    .when(Boolean(open), (e) => e.child(stashBar(v, t, mono, open)))
+    .when(Boolean(open), (e) =>
+      e.child(v.detailPanel(t, mono, { hash: open.hash, short: open.short, parents: [], refs: [] })),
+    );
+}

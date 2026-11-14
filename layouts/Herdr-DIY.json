@@ -139,10 +139,27 @@
                     },
                     {
                       "id": "changes",
-                      "type": "block",
-                      "content": {
-                        "mod": "changes"
-                      }
+                      "type": "column",
+                      "resizable": false,
+                      "children": [
+                        {
+                          "content": {
+                            "mod": "git-tools"
+                          },
+                          "type": "block",
+                          "size": {
+                            "px": 34
+                          },
+                          "id": "git-tools"
+                        },
+                        {
+                          "content": {
+                            "mod": "better-changes"
+                          },
+                          "type": "block",
+                          "id": "git-changes"
+                        }
+                      ]
                     }
                   ],
                   "active": "files"
@@ -173,6 +190,7 @@
       "resizable": false
     }
   ],
+  "title": "Herdr DIY",
   "background": "canvas",
   "terminal_padding": [
     14,
@@ -186,6 +204,5 @@
   "traffic_lights": [
     12,
     16
-  ],
-  "title": "Herdr DIY"
+  ]
 }
