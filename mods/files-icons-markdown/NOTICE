@@ -8,3 +8,4 @@ Material Icon Theme icons retain their MIT license (LICENSE-material-icon-theme.
 Local modifications combine colored icons with inline read-only Markdown and source switching,
 retain Windows path handling and context guards, isolate assets under files-icons-markdown,
 and omit image caching and the optional external Markdown Browser menu.
+cybertron288 additions are MIT licensed; see LICENSE-cybertron288.txt.
