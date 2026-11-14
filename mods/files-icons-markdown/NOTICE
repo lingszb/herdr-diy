@@ -1,0 +1,10 @@
+Files Icons Markdown combines two community Herdr Files mods:
+- cybertron288/herdr-mods, file-icons, commit 34e7c3348e954fd0a1147b846898db8c3e37e526
+  https://github.com/cybertron288/herdr-mods/tree/main/file-icons
+- regally7011/herdr-files-markdown, commit 2a6067ea58397c3bc14d8d7aeecb9fbc624e6a23
+  https://github.com/regally7011/herdr-files-markdown
+Both derive from Herdr App's Files mod (Apache-2.0; see LICENSE).
+Material Icon Theme icons retain their MIT license (LICENSE-material-icon-theme.txt).
+Local modifications combine colored icons with inline read-only Markdown and source switching,
+retain Windows path handling and context guards, isolate assets under files-icons-markdown,
+and omit image caching and the optional external Markdown Browser menu.

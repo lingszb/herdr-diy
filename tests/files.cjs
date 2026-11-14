@@ -1,0 +1,74 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { execFileSync } = require('node:child_process');
+const root = path.resolve(__dirname, '..');
+const mod = path.join(root, 'mods/files-icons-markdown');
+let reads = [];
+const tasks = [];
+const cwd = path.join(root, '.tmp/verification/中文 (Files) O’Neil');
+fs.mkdirSync(cwd, { recursive: true });
+fs.writeFileSync(path.join(cwd, '中文说明.md'), '# 中文');
+const context = vm.createContext({
+  View: class {},
+  spaces: () => [{ active: true, id: 'test', folder: cwd }],
+  panes: () => [], focused: () => ({}), window: () => ({ platform: 'windows' }),
+  settings: () => ({ dark: true, font_family: 'Consolas' }), theme: () => ({}),
+  readTextFile: () => new Promise(resolve => reads.push(resolve)),
+  EditorState: { new: options => ({ ...options, release() { this.released = true; } }) },
+  exec: async (command, args) => ({ code: 0, stdout: execFileSync(command, args, { encoding: 'utf8' }) }),
+});
+let source = fs.readFileSync(path.join(mod, 'main.js'), 'utf8').replace(/^import .*;\r?\n/gm, '');
+const icons = fs.readFileSync(path.join(mod, 'icons.js'), 'utf8').replace('export default', 'globalThis.ICONS =');
+vm.runInContext(icons, context);
+vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, key, directory, watchPath };', context);
+const { Files, icon, prose, key, directory, watchPath } = context.api;
+const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
+async function flush() { await Promise.all(tasks.splice(0)); }
+function view() {
+  const value = new Files();
+  value.root = cwd;
+  value.context = { key: key(), cwd, on: null };
+  return value;
+}
+(async () => {
+  assert.equal(prose('---\r\ntitle: test\r\n---\r\n# Heading'), '# Heading');
+  assert.equal(watchPath('\\\\?\\D:\\中文\\README.md', null), 'd:/中文/readme.md');
+  assert.equal(watchPath('\\\\?\\UNC\\server\\Share\\说明.md', null), '//server/share/说明.md');
+  assert.equal(watchPath('/repo/README.md', 'linux'), '/repo/README.md');
+  for (const dark of [true, false]) {
+    for (const [name, dir] of [['app.ts', false], ['package.json', false], ['README.md', false], ['src', true], ['.github/workflows', true], ['unknown', false]]) {
+      for (const open of [false, true]) {
+        const asset = icon(name, dir, open, dark);
+        assert(asset.startsWith('mods/files-icons-markdown/'));
+        assert(fs.existsSync(path.join(root, asset)), asset);
+      }
+    }
+  }
+  const entries = await directory(cwd, null);
+  assert(entries.some(e => e.name === '中文说明.md' && !e.dir), 'Unicode, spaces and apostrophes must survive Windows listing');
+  const v = view();
+  v.show('a.md', cx); v.show('b.ts', cx); v.show('a.md', cx);
+  const [oldA, b, newA] = reads.splice(0);
+  newA('# Current'); oldA('# Stale'); b('stale code');
+  await flush();
+  assert.equal(v.text, '# Current', 'A → B → A must not display the first A read');
+  assert.equal(v.code, null);
+  v.toggleSource(cx);
+  assert.equal(v.code.value, '# Current'); assert.equal(v.code.readonly, true);
+  const editor = v.code;
+  v.toggleSource(cx);
+  assert(editor.released); assert.equal(v.markdownSource, false);
+  v.show('a.md', cx); reads.shift()(null); await flush();
+  assert.equal(v.text, null); assert.match(v.fileError, /no longer/);
+  v.show('binary.md', cx); reads.shift()('a\0b'); await flush();
+  assert.match(v.fileError, /Binary/);
+  v.show('APP.TS', cx); reads.shift()('const answer = 42'); await flush();
+  assert.equal(v.code.language, 'js'); assert.equal(v.code.readonly, true);
+  v.show('late.md', cx); v.show(null); reads.shift()('# Late'); await flush();
+  assert.equal(v.file, null); assert.equal(v.text, null);
+  v.show('remote.md', cx); v.context = { key: 'another space' }; reads.shift()('# Wrong space'); await flush();
+  assert.equal(v.text, null);
+  console.log('PASS: icon assets, Windows Unicode paths, Markdown/source, read races, binary/missing files, context isolation, code preview');
+})().catch(error => { console.error(error); process.exitCode = 1; });
