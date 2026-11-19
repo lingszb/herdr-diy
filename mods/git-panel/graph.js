@@ -2,6 +2,7 @@
 import { div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { ROW, LANE, MAX_LANES, alpha } from "./shared.js";
+import { commitRefs } from "./log.js";
 
 export function drawLanes(v, row, t) {
   const pal = [t.accent, t.ansi2, t.ansi3, t.ansi5, t.ansi6, t.ansi1, t.ansi4, t.ansi10];
@@ -69,7 +70,7 @@ export function drawLanes(v, row, t) {
   };
   for (const j of joins) bend(j, false);
   for (const j of links) bend(j, true);
-  if (lane < MAX_LANES && row.c.refs.some((r) => r.kind === "head")) {
+  if (lane < MAX_LANES && row.c.hash === v.head) {
     // The checked-out commit: a ring in the accent color around a filled core.
     out.push(
       div()
@@ -134,6 +135,7 @@ export function refChip(v, ref, t) {
 export function commitRow(v, row, t) {
   const c = row.c,
     picked = v.sel === c.hash;
+  const refs = commitRefs(c, v.head, v.branch);
   // With a search, rows that do not match are dimmed (not removed, so the lanes stay intact) and
   // the match the list last moved to is tinted.
   const miss = Boolean(v.hitQuery) && !v.hitSet.has(c.hash),
@@ -154,14 +156,14 @@ export function commitRow(v, row, t) {
     .when(picked, (e) => e.bg(t.selected))
     .hover((s) => s.bg(t.hover))
     .child(drawLanes(v, row, t))
-    .children(c.refs.slice(0, 3).map((r) => refChip(v, r, t)))
-    .when(c.refs.length > 3, (e) =>
+    .children(refs.slice(0, 3).map((r) => refChip(v, r, t)))
+    .when(refs.length > 3, (e) =>
       e.child(
         div()
           .flex_none()
           .text_size(12)
           .text_color(t.dim)
-          .child(`+${c.refs.length - 3}`),
+        .child(`+${refs.length - 3}`),
       ),
     )
     .child(

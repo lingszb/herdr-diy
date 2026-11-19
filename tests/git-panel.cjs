@@ -5,12 +5,13 @@ const path = require('node:path');
 const folder = path.resolve(__dirname, '../mods/git-panel');
 function load(file, names, dependencies = {}) {
   const source = fs.readFileSync(path.join(folder, file), 'utf8')
-    .replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/^export /gm, '');
+    .replace(/^import[\s\S]*?;\r?\n/gm, '').replace(/^export (?:default )?/gm, '');
   return new Function(...Object.keys(dependencies), source + `\nreturn { ${names} };`)(...Object.values(dependencies));
 }
 const { splitDiff, ciState } = load('prs.js', 'splitDiff, ciState');
 const { parseBranches } = load('refs.js', 'parseBranches');
-const { parseLog, layout } = load('log.js', 'parseLog, layout', { MAX_LANES: 10 });
+const logHelpers = load('log.js', 'FORMAT, parseLog, layout, commitRefs, matches', { MAX_LANES: 10 });
+const { parseLog, layout, commitRefs, matches } = logHelpers;
 const quoted = value => '"' + [...Buffer.from(value)].map(byte => byte >= 128 ? '\\' + byte.toString(8) : String.fromCharCode(byte)).join('') + '"';
 
 test('GitHub UTF-8 octal paths map to the real Unicode PR filename', () => {
@@ -39,6 +40,90 @@ test('branch tracking and graph lanes retain diverging branch information', () =
   assert.equal(branch.ahead, 2); assert.equal(branch.behind, 1); assert.equal(branch.current, true);
   const commits = parseLog('aaa\x1fbbb\x1fTest\x1fnow\x1fHEAD -> feat/test\x1fFeature\x1ebbb\x1f\x1fTest\x1fnow\x1fmain\x1fBase\x1e');
   assert.equal(layout(commits).rows.length, 2);
+});
+
+test('Graph switches existing branches without reloading history, even during a refresh', async () => {
+  let head = 'aaa', branch = 'main', logReads = 0, release;
+  const pending = [];
+  const result = (stdout = '', code = 0) => ({ code, stdout, stderr: '' });
+  const exec = async (_cmd, [command, ...args]) => {
+    if (command === 'for-each-ref') return result('aaa refs/heads/main\nbbb refs/heads/feat/test\n');
+    if (command === 'rev-parse') return result(head);
+    if (command === 'symbolic-ref') return branch ? result('refs/heads/' + branch) : result('', 1);
+    if (command === 'status' && release === undefined && logReads === 1) {
+      return new Promise(resolve => { release = () => resolve(result()); });
+    }
+    if (command === 'status') return result();
+    if (command === 'switch') {
+      branch = args[0];
+      head = 'bbb';
+      return result();
+    }
+    if (command === 'log') {
+      logReads++;
+      if (branch === null) assert.ok(args.includes(head), 'detached tip is included in Git history');
+      return result('aaa\x1fbbb\x1fTest\x1fnow\x1frefs/heads/main\x1fMain\x1ebbb\x1f\x1fTest\x1fnow\x1frefs/heads/feat/test\x1fFeature\x1e');
+    }
+    return result('', 1);
+  };
+  const { GitPanel } = load('main.js', 'GitPanel', {
+    View: class {}, READ: [], exec, ...logHelpers,
+    parseStatus: () => ({ changed: 0, conflicts: 0 }), inProgress: async () => null, loadCurrentPr() {},
+  });
+  const { switchBranch } = load('ops.js', 'switchBranch', { exec, READ: [] });
+  const v = Object.assign(new GitPanel(), {
+    context: 'fixture', root: 'fixture', limit: 100, tab: 'graph',
+    where: () => ({ cwd: 'fixture', on: null }), ctx: () => 'fixture', watch() {},
+  });
+  const cx = { notify() {}, timer: { after() {} }, spawn(fn) { pending.push(fn(cx)); } };
+  v.refresh(cx);
+  await pending.shift();
+  const rows = v.rows;
+  v.refresh(cx);
+  const stale = pending.shift();
+  switchBranch(v, 'feat/test', cx);
+  await pending.shift();
+  release();
+  await stale;
+  await pending.shift();
+
+  assert.equal(logReads, 1);
+  assert.equal(v.rows, rows);
+  assert.equal(v.branch, 'feat/test');
+  assert.deepEqual(commitRefs(rows[0].c, v.head, v.branch), [{ name: 'main', kind: 'local' }]);
+  assert.deepEqual(commitRefs(rows[1].c, v.head, v.branch), [{ name: 'feat/test', kind: 'head' }]);
+
+  head = 'ccc';
+  branch = null;
+  v.refresh(cx);
+  await pending.shift();
+  assert.equal(logReads, 2);
+  assert.equal(matches({ ...rows[1].c, hash: 'ccc' }, 'head', v.head, v.branch), true);
+});
+
+test('The open branch menu owns the click over the commit list', () => {
+  let commitClick, stopped = 0, switched = 0;
+  const element = {
+    flex_1() { return this; }, min_h() { return this; }, relative() { return this; },
+    child() { return this; }, track_scroll() { return this; }, size_full() { return this; },
+    viewport_from_layout() { return this; }, absolute() { return this; }, inset_0() { return this; },
+    when(condition, build) { return condition ? build(this) : this; },
+    on_item_click(handler) { commitClick = handler; return this; },
+  };
+  const { commitList } = load('render.js', 'commitList', {
+    div: () => element, v_virtual_list: () => element, Scrollbar: { vertical: () => element }, ROW: 34,
+  });
+  const { checkout } = load('menu.js', 'checkout', { switchBranch: () => switched++ });
+  const v = { menu: true, rows: [{}] };
+  const cx = { notify() {}, stop_propagation() { stopped++; } };
+  commitList(v, {});
+  assert.equal(commitClick, undefined);
+  checkout(v, 'l:graph-test', cx);
+  checkout(v, 'l:graph-test', cx);
+  assert.equal(stopped, 2);
+  assert.equal(switched, 1);
+  commitList(v, {});
+  assert.equal(typeof commitClick, 'function');
 });
 
 test('merge refuses a new remote head after confirmation instead of merging unseen code', async () => {

@@ -210,9 +210,12 @@ function commitList(v, t) {
       )
         .track_scroll(v.scroll)
         .size_full()
-        .on_item_click((hash, cx) => {
-          if (!v.blocked()) selectCommit(v, hash, cx);
-        }),
+        // The virtual list behind the branch menu must not capture the same click.
+        .when(!v.menu, (list) =>
+          list.on_item_click((hash, cx) => {
+            if (!v.blocked()) selectCommit(v, hash, cx);
+          }),
+        ),
     )
     .child(Scrollbar.vertical("gg-list").viewport_from_layout().absolute().inset_0())
     .when(!v.rows.length, (e2) =>

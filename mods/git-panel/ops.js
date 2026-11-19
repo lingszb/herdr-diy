@@ -48,7 +48,6 @@ export function op(v, label, args, cx, cmd = "git", extra = {}) {
       v.note = { ok: false, text: `${label} failed: ${e}` };
     } finally {
       v.busy = null;
-      v.signature = null;
       const mine = v.note;
       // Only a success note times out: `done` may have swapped in a refusal, which stays until replaced.
       if (ok && !extra.keep && v.note?.ok)

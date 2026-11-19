@@ -9,14 +9,16 @@ import { small, field } from "./ui.js";
 // hitQuery is the text actually applied.
 export function hits(v) {
   const q = v.roomy ? v.search : "";
-  if (v.hitRows === v.rows && v.hitQuery === q) return;
+  if (v.hitRows === v.rows && v.hitQuery === q && v.hitHead === v.head && v.hitBranch === v.branch) return;
   v.hitRows = v.rows;
   v.hitQuery = q;
+  v.hitHead = v.head;
+  v.hitBranch = v.branch;
   v.hitList = [];
   v.hitSet = new Set();
   if (q) {
     v.rows.forEach((r, i) => {
-      if (matches(r.c, q)) {
+      if (matches(r.c, q, v.head, v.branch)) {
         v.hitList.push(i);
         v.hitSet.add(r.c.hash);
       }

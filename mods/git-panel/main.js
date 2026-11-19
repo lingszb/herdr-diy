@@ -36,6 +36,7 @@ const CACHED = [
   "lanes",
   "more",
   "branch",
+  "head",
   "sync",
   "upstreamGone",
   "work",
@@ -72,6 +73,7 @@ export default class GitPanel extends View {
     /** @type {string} the theme's mono font, set on each render for the row renderers */
     this.mono = "JetBrains Mono";
     this.branch = null;
+    this.head = null;
     this.sync = null;
     /** @type {{ changed: number, conflicts: number } | null} files that differ from HEAD */
     this.work = null;
@@ -88,7 +90,6 @@ export default class GitPanel extends View {
     this.armed = null;
     this.armSeq = 0;
     this.menu = false;
-    this.guard = 0;
     this.branches = [];
     this.filter = "";
     this.tab = TABS.includes(props()?.tab) ? props().tab : LAST_TAB;
@@ -173,7 +174,12 @@ export default class GitPanel extends View {
   }
 
   refresh(cx, force = false) {
-    if (this.loading) return;
+    if (this.loading || this.busy) {
+      // A write or pagination needs a follow-up read even if an earlier refresh is still running.
+      if (force) this.refreshPending = true;
+      return;
+    }
+    this.refreshPending = false;
     const { cwd, on } = this.where(),
       context = this.ctx();
     if (context !== this.context) {
@@ -187,6 +193,7 @@ export default class GitPanel extends View {
       this.limit = PAGE;
       this.more = false;
       this.branch = null;
+      this.head = null;
       this.sync = null;
       this.work = null;
       this.inprog = null;
@@ -200,6 +207,7 @@ export default class GitPanel extends View {
       force = true;
     }
     if (!cwd) return;
+    const limit = this.limit;
     this.loading = true;
     cx.spawn(async (cx) => {
       let changed = force;
@@ -222,47 +230,55 @@ export default class GitPanel extends View {
         const [refs, head, sym, ab, st, info] = await Promise.all([
           git(["for-each-ref", "--format=%(objectname) %(refname)"]),
           git(["rev-parse", "HEAD"]),
-          git(["symbolic-ref", "--short", "-q", "HEAD"]),
+          git(["symbolic-ref", "-q", "HEAD"]),
           git(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]),
           // Like the probe below, a failed status only hides the pill, never the graph.
           git(["status", "--porcelain=v2", "-z", "--no-renames"]).catch(() => ({ code: 1, stdout: "", stderr: "" })),
           // A failure here only hides the banner; it never stops the graph from loading.
           inProgress(git, root, on).catch(() => null),
         ]);
-        if (this.ctx() !== context) return;
+        if (this.ctx() !== context || this.busy || this.refreshPending) return;
         const work = st.code === 0 ? parseStatus(st.stdout) : null;
         const prog = info?.label ?? null,
           progId = info?.id ?? "";
         const progChanged = prog !== this.inprog || progId !== this.inprogId;
         if (work?.changed !== this.work?.changed || work?.conflicts !== this.work?.conflicts || progChanged)
           changed = true;
-        this.work = work;
-        // An armed Abort belongs to the operation the banner showed; when it ends or another one
-        // starts (even of the same kind), the arm goes with it.
-        if (progChanged && this.armed?.startsWith("abort:")) this.armed = null;
-        this.inprog = prog;
-        this.inprogId = progId;
         const counts = ab.code === 0 ? ab.stdout.trim().split(/\s+/).map(Number) : null;
-        const signature = `${refs.stdout}|${head.stdout}|${sym.stdout}|${counts}|${this.limit}`;
-        const branch = sym.code === 0 ? sym.stdout.trim() : null;
+        const symbolic = sym.code === 0 ? sym.stdout.trim() : "";
+        const branch = symbolic.startsWith("refs/heads/") ? symbolic.slice(11) : null;
+        const headHash = head.code === 0 ? head.stdout.trim() : null;
+        // Local branch tips are already included by --branches. Detached HEAD may add history.
+        const extraTip = branch ? null : headHash;
+        const signature = JSON.stringify([refs.stdout, extraTip, Boolean(headHash), limit]);
         // No usable upstream is either "never set" or "set, but its remote-tracking ref is gone"
         // (e.g. deleted after a merge and pruned). Push must not silently re-publish in the latter case.
         // Resolved before anything is assigned, so branch, sync and upstreamGone change together.
         let gone = false;
         if (!counts && branch) {
           const cfg = await git(["config", "--get", `branch.${branch}.merge`]);
-          if (this.ctx() !== context) return;
+          if (this.ctx() !== context || this.busy || this.refreshPending) return;
           gone = cfg.code === 0 && cfg.stdout.trim() !== "";
         }
+        this.work = work;
+        // An armed Abort belongs to the operation the banner showed.
+        if (progChanged && this.armed?.startsWith("abort:")) this.armed = null;
+        this.inprog = prog;
+        this.inprogId = progId;
         this.root = root;
         this.on = on;
+        const sync = counts ? { behind: counts[0], ahead: counts[1] } : null;
+        if (branch !== this.branch || headHash !== this.head || gone !== this.upstreamGone ||
+            sync?.behind !== this.sync?.behind || sync?.ahead !== this.sync?.ahead)
+          changed = true;
         // Behind/ahead of the upstream; null when the branch has none (or HEAD is detached).
         this.branch = branch;
-        this.sync = counts ? { behind: counts[0], ahead: counts[1] } : null;
+        this.head = headHash;
+        this.sync = sync;
         this.upstreamGone = gone;
         this.watch(root, cx);
         // An error from the last read is retried even when the refs did not change.
-        if (!force && signature === this.signature && !this.error) {
+        if (signature === this.signature && !this.error) {
           // The graph is unchanged, but the pills (changed files, ahead/behind) are not part of the
           // signature: keep the remembered copy current, so a reopened overlay never paints old ones.
           remember(this, context);
@@ -273,13 +289,15 @@ export default class GitPanel extends View {
           "--branches",
           "--remotes",
           "--tags",
-          "HEAD",
+          ...(extraTip ? [extraTip] : headHash ? [] : ["HEAD"]),
+          "--decorate=full",
+          "--decorate-refs-exclude=HEAD",
           "--date-order",
           "-n",
-          String(this.limit),
+          String(limit),
           `--format=${FORMAT}`,
         ]);
-        if (this.ctx() !== context) return;
+        if (this.ctx() !== context || this.busy || this.refreshPending) return;
         if (log.code !== 0) {
           const error = log.stderr.trim() || "No commits yet";
           // The same failure again (it is retried on every refresh) is not worth a repaint.
@@ -293,7 +311,7 @@ export default class GitPanel extends View {
         const l = layout(commits);
         this.rows = l.rows;
         this.lanes = l.lanes;
-        this.more = commits.length >= this.limit;
+        this.more = commits.length >= limit;
         this.error = null;
         this.signature = signature;
         changed = true;
@@ -307,6 +325,11 @@ export default class GitPanel extends View {
         }
       } finally {
         this.loading = false;
+        if (this.refreshPending && !this.busy) {
+          this.refreshPending = false;
+          this.refresh(cx, true);
+          return;
+        }
         if (changed) cx.notify();
         if (this.tab === "prs") loadPrs(this, cx);
         if (this.tab === "config") loadConfig(this, cx);
@@ -338,11 +361,8 @@ export default class GitPanel extends View {
     this.refresh(cx, true);
   }
 
-  // Nothing under the branch menu is hit-blocked, so a click that picks a branch (or dismisses the
-  // menu) would also reach the commit list or a toolbar button behind it. While the menu is open,
-  // and for a moment after it closes, those handlers ignore clicks.
   blocked() {
-    return this.menu || Date.now() < this.guard;
+    return this.menu;
   }
 
   // The methods below forward to the feature modules; the modules (refs.js, prs.js, history.js, ...)

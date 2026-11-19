@@ -22,7 +22,10 @@ export function parseLog(text) {
           ? refs.split(", ").map((x) => {
               if (x.startsWith("HEAD -> ")) return { name: x.slice(8), kind: "head" };
               if (x === "HEAD") return { name: "HEAD", kind: "head" };
-              if (x.startsWith("tag: ")) return { name: x.slice(5), kind: "tag" };
+              if (x.startsWith("tag: ")) return { name: x.replace(/^tag: (?:refs\/tags\/)?/, ""), kind: "tag" };
+              if (x.startsWith("refs/heads/")) return { name: x.slice(11), kind: "local" };
+              if (x.startsWith("refs/remotes/")) return { name: x.slice(13), kind: "remote" };
+              if (x === "refs/stash") return { name: "stash", kind: "local" };
               return { name: x, kind: x.includes("/") ? "remote" : "local" };
             })
           : [],
@@ -30,13 +33,22 @@ export function parseLog(text) {
     });
 }
 
+export function commitRefs(c, head, branch) {
+  if (c.hash !== head) return c.refs;
+  const name = branch ?? "HEAD";
+  return [
+    { name, kind: "head" },
+    ...c.refs.filter((ref) => branch === null || ref.kind !== "local" || ref.name !== branch),
+  ];
+}
+
 // Whether a commit matches the (lowercased) search text: subject, author, a ref name, or the start of its hash.
-export function matches(c, q) {
+export function matches(c, q, head, branch) {
   return (
     c.subject.toLowerCase().includes(q) ||
     c.author.toLowerCase().includes(q) ||
     c.hash.startsWith(q) ||
-    c.refs.some((r) => r.name.toLowerCase().includes(q))
+    commitRefs(c, head, branch).some((r) => r.name.toLowerCase().includes(q))
   );
 }
 

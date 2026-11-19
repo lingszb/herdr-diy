@@ -9,7 +9,6 @@ import { pill } from "./ui.js";
 
 export function closeMenu(v, cx) {
   v.menu = false;
-  v.guard = Date.now() + 400;
   cx.notify();
 }
 
@@ -69,6 +68,8 @@ export function menuItems(v) {
 }
 
 export function checkout(v, key, cx) {
+  cx.stop_propagation();
+  if (!v.menu) return;
   const kind = key[0],
     name = key.slice(2);
   closeMenu(v, cx);
@@ -119,12 +120,16 @@ export function menuPanel(v, t) {
         .id("gg-backdrop")
         .absolute()
         .inset_0()
-        .on_click((_e, cx) => closeMenu(v, cx)),
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          closeMenu(v, cx);
+        }),
     )
     .child(
       v_flex()
         .id("gg-menu")
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => cx.stop_propagation())
         .absolute()
         .left(14)
         .top(50)
