@@ -19,7 +19,7 @@ if (!(Test-Path -LiteralPath (Join-Path $appHome 'mods/sheet-pane/main.js'))) {
 $pane.header.content.mod = 'sheet-pane'
 $pane.header.program_background = $true
 $pane.header.height = 32
-$pane.gap = 4
+$pane.gap = 1
 $pane.radius = 6
 $pane.focus_lone = $false
 $pane.veil = 0.15
@@ -29,14 +29,45 @@ $work.children = @($work.children | Where-Object {
 })
 $officialPath = Join-Path $appHome 'layouts/main.json'
 $official = Get-Content -LiteralPath $officialPath -Raw | ConvertFrom-Json -AsHashtable -Depth 100
-if (!$official.options.space_marks) {
-    throw 'The built-in layout does not declare Space marks.'
+$officialOptions = $official.options
+foreach ($key in @('pane_gaps', 'sidebar_button', 'space_marks', 'helpers')) {
+    if (!$officialOptions[$key]) { throw "The built-in layout does not declare $key." }
 }
 if (!$layout.options) { $layout.options = [ordered]@{} }
-$layout.options.space_marks = $official.options.space_marks
+foreach ($key in $officialOptions.Keys) {
+    $layout.options[$key] = $officialOptions[$key]
+}
+
+# The official sheet's equivalent container in this layout is work-body.
+foreach ($patch in $layout.options.pane_gaps.set.Values) {
+    $patch['work-body'] = $patch['sheet']
+    $patch.Remove('sheet')
+}
+
+# The official header and tab row share the hide/rail behavior and restore button.
+$sidebar = $layout.children | Where-Object id -eq 'sidebar'
+$brand = $sidebar.children | Where-Object id -eq 'brand'
+$tabs = $work.children | Where-Object id -eq 'tabs'
+if (!$brand -or !$tabs) { throw 'The Herdr-DIY sidebar header or tab row is missing.' }
+foreach ($mod in @('sheet-side', 'sheet-tabs')) {
+    if (!(Test-Path -LiteralPath (Join-Path $appHome "mods/$mod/main.js"))) {
+        throw "This update requires the built-in $mod mod."
+    }
+}
+$brand.content = [ordered]@{ mod = 'sheet-side'; props = [ordered]@{ part = 'top' } }
+$tabs.content.mod = 'sheet-tabs'
+$tabs.size.px = 46
+if (!($body.children | Where-Object id -eq 'sheet-left-margin')) {
+    $margin = [ordered]@{
+        id = 'sheet-left-margin'; type = 'row'; size = [ordered]@{ px = 8 }
+        hidden = $true; children = @()
+    }
+    $body.children = @($margin) + @($body.children)
+}
 
 $existing = @(
     'mods/better-sidebar/views/spaces.js'
+    'mods/better-sidebar/views/agents.js'
     'mods/files-icons-markdown/main.js'
     'mods/better-changes/git/repository.js'
     'mods/better-changes/git/reads.js'

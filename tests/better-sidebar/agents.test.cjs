@@ -60,6 +60,7 @@ function harness(view) {
     closeOverlay() {},
     props: () => ({ view }),
     window: () => ({ platform: "macos" }),
+    layoutOptions: () => ({}),
     layout: () => live.root ?? { id: "sidebar", size: { px: 268 } },
     updates: () => ({ app: { ready: live.updateReady } }),
     nextCommand: () => new Promise((resolve) => live.commands.push(resolve)),
@@ -138,6 +139,31 @@ function agents(sort) {
 
 // Headers and agents in the order drawn.
 const rows = (tree) => find(tree, "ag-list").nodes.map((n) => n.id);
+
+test("agent rows prefer their own live title and fall back to tab and program names", () => {
+  const { h, mod } = agents("grouped");
+  const [codex, claude, pathTitle, genericTitle, noTab] = h.live.agents;
+  Object.assign(codex, {
+    tab_name: "Shared tab", title: "修复 Graph", program: { name: "Codex", key: "codex" },
+  });
+  Object.assign(claude, {
+    tab: codex.tab, tab_name: codex.tab_name, title: "Review API @ v2",
+    program: { name: "Claude Code", key: "claude-code" },
+  });
+  Object.assign(pathTitle, { title: "D:\\repo", tab_name: "Platform tab" });
+  Object.assign(genericTitle, { title: "CODEX", program: { name: "Codex", key: "codex" } });
+  Object.assign(noTab, { tab: "missing", title: "user@host:~/repo", program: { name: "Pi", key: "pi" } });
+  const name = (tree, agent) => strings(find(tree, `ag-${agent.address}`));
+  const tree = mod.render(cx);
+  assert.match(name(tree, codex), /修复 Graph/);
+  assert.match(name(tree, claude), /Review API @ v2/);
+  assert.doesNotMatch(name(tree, claude), /修复 Graph|Shared tab/);
+  assert.match(name(tree, pathTitle), /Platform tab/);
+  assert.match(name(tree, genericTitle), /Notes/);
+  assert.match(name(tree, noTab), /Pi/);
+  claude.title = "Updated Claude session";
+  assert.match(name(mod.render(cx), claude), /Updated Claude session/);
+});
 
 test("name prefixes are ticket-like, in either case when numbered", () => {
   const h = harness("agents");
@@ -280,4 +306,24 @@ test("the panel toggle hides the right panel by click and key, and names what it
   assert.ok(find(toggle.render(), "panel-toggle"));
   h.live.root = { id: "root", children: [] };
   assert.equal(find(toggle.render(), "panel-toggle"), undefined, "no panel, no button");
+});
+
+test("Helpers follows the layout default and retains manual exceptions", () => {
+  const h = harness("agents");
+  const settings = { helpers: "folded" };
+  let stored = null;
+  h.context.layoutOptions = () => settings;
+  h.context.localStorage = {
+    getItem: () => stored,
+    setItem: (_key, value) => { stored = value; },
+  };
+  const mod = load(h, "views/agents.js", "Agents");
+  assert.equal(mod.helpersFolded("parent"), true);
+  mod.toggleHelpers("parent", cx);
+  assert.equal(mod.helpersFolded("parent"), false);
+  settings.helpers = "show";
+  assert.equal(mod.helpersFolded("other"), false);
+  mod.toggleHelpers("other", cx);
+  assert.equal(mod.helpersFolded("other"), true);
+  assert.equal(new h.context.Agents().helpersFolded("other"), true);
 });
