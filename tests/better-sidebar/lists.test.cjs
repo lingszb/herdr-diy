@@ -58,6 +58,7 @@ async function harness({ settings = {}, tab = null, panes = [], sharedValues = {
     focused: () => null,
     machines: () => [],
     theme: () => new Proxy({}, { get: (_t, k) => String(k) }),
+    layoutOptions: () => ({ space_marks: "color" }),
     layout: () => ({ id: "sidebar", size: { px: 268 } }),
     window: () => ({ active: true, platform: "macos" }),
     props: () => ({ view: "lists" }),

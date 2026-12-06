@@ -15,6 +15,7 @@ import {
   watchFolder,
   window,
   layout,
+  layoutOptions,
 } from "herdr";
 import { PRStatusObserver, prPlaceKey, prAppearance } from "../git/pr-status.js";
 import { spaceFolder, checkoutKey, readCheckout } from "../git/checkouts.js";
@@ -682,6 +683,10 @@ export class Spaces {
   avatar(w, t) {
     const color = (shared("space.colors") ?? {})[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : (AVATAR_COLORS[color] ?? t[color]);
+    if (layoutOptions().space_marks !== "letter") {
+      return h_flex().size(18).flex_none().items_center().justify_center()
+        .child(div().size(8).rounded_full().bg(fill));
+    }
     return h_flex()
       .size(18)
       .flex_none()
@@ -695,7 +700,7 @@ export class Spaces {
       .child([...w.name][0]?.toUpperCase() ?? "?");
   }
 
-  compact({ w, i }, t) {
+  compact({ w }, t) {
     const badge = this.prBadge(w, t, true);
     return h_flex()
       .id(`space-${w.id}`)
@@ -706,11 +711,8 @@ export class Spaces {
       .when(w.active, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
       .on_click(() => run("space.select", { id: w.id }))
-      .child(
-        div()
-          .text_color(w.active ? t.foreground : t.muted)
-          .child(String(i + 1)),
-      )
+      .items_center()
+      .child(this.avatar(w, t))
       .when(Boolean(badge), (el) => el.child(badge))
       .when(!badge, (el) => el.child(div().text_color(tone(t, w.status)).child(glyph(w.status))));
   }

@@ -74,6 +74,7 @@ function harness() {
     panes: () => live.panes,
     machines: () => live.machines,
     theme: () => colors,
+    layoutOptions: () => ({ space_marks: "color" }),
     layout: () => ({ id: "sidebar", size: { px: 268 } }),
     window: () => ({ active: true }),
     props: () => ({}),

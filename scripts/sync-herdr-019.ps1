@@ -24,7 +24,19 @@ $pane.radius = 6
 $pane.focus_lone = $false
 $pane.veil = 0.15
 
+$work.children = @($work.children | Where-Object {
+    $_.id -ne 'status' -or $_.content.mod -ne 'workspace-status'
+})
+$officialPath = Join-Path $appHome 'layouts/main.json'
+$official = Get-Content -LiteralPath $officialPath -Raw | ConvertFrom-Json -AsHashtable -Depth 100
+if (!$official.options.space_marks) {
+    throw 'The built-in layout does not declare Space marks.'
+}
+if (!$layout.options) { $layout.options = [ordered]@{} }
+$layout.options.space_marks = $official.options.space_marks
+
 $existing = @(
+    'mods/better-sidebar/views/spaces.js'
     'mods/files-icons-markdown/main.js'
     'mods/better-changes/git/repository.js'
     'mods/better-changes/git/reads.js'
