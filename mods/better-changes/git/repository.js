@@ -1,6 +1,7 @@
+import { repoStatus, invalidateRepoStatus } from "../repo-status.js";
 // The mod's Git state: following the repository, changing the index, history,
 // commit and amend. The reads themselves are in git-reads.js.
-import { spaces, panes, focused, exec, watchFolder, shared, setShared } from "herdr";
+import { spaces, panes, focused, exec, watchFolder, shared, setShared, window } from "herdr";
 import {
   readStatus,
   readBranchAndRepo,
@@ -68,8 +69,8 @@ export const gitMethods = {
     return context === this.contextKey();
   },
 
-  refresh(cx) {
-    if (this.loading || this.busy) return;
+  refresh(cx, { after = 0, force = false } = {}) {
+    if (this.loading || this.busy || (!force && window()?.active === false)) return;
     const { cwd, on } = this.location();
     const context = this.contextKey();
     if (context !== this.context) this.startNewContext(context);
@@ -79,7 +80,7 @@ export const gitMethods = {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        await this.readRepository(cwd, on, context, cx);
+        await this.readRepository(cwd, on, context, cx, { after, force });
       } catch (error) {
         if (this.isCurrent(context)) this.error = error.message;
       } finally {
@@ -115,7 +116,7 @@ export const gitMethods = {
     }
   },
 
-  async readRepository(cwd, on, context, cx) {
+  async readRepository(cwd, on, context, cx, { after, force }) {
     const top = await this.git(["rev-parse", "--show-toplevel"], cwd, on);
     if (!this.isCurrent(context)) return;
     if (top.code !== 0) {
@@ -127,7 +128,12 @@ export const gitMethods = {
 
     const root = top.stdout.trim();
     const git = (args) => this.git(args, root, on);
-    const status = await readStatus(git);
+    if (force) invalidateRepoStatus(root, on);
+    const scan = await repoStatus(root, on ?? null, { after, allowInactive: force }, cx,
+      () => this.isCurrent(context));
+    if (!scan || !this.isCurrent(context)) return;
+    if (scan.error) throw scan.error;
+    const status = await readStatus(git, scan.status);
     if (!this.isCurrent(context)) return;
     this.storeStatus(root, on, status);
     this.watch(root, cx);
@@ -171,7 +177,7 @@ export const gitMethods = {
       try {
         while (this.watched === root) {
           await watchFolder(root);
-          if (this.watched === root) this.refresh(cx);
+          if (this.watched === root) this.refresh(cx, { after: Date.now() });
         }
       } catch {
         if (this.watched === root) this.watched = null;
@@ -230,6 +236,7 @@ export const gitMethods = {
           if (result.code !== 0) throw Error((result.stderr || result.stdout).trim());
         }
         this.reload = Date.now();
+        invalidateRepoStatus(root, on);
         setShared("better-changes.reload", { root, on: on ?? null, at: this.reload });
       } catch (error) {
         this.note = `${action === "stage" ? "Stage" : "Unstage"} failed: ${error.message}`;
@@ -402,6 +409,7 @@ export const gitMethods = {
         );
         if (result.code !== 0) throw Error((result.stderr || result.stdout).trim());
         this.reload = Date.now();
+        invalidateRepoStatus(root, on);
         setShared("better-changes.reload", { root, on: on ?? null, at: this.reload });
         if (this.isCurrent(context)) {
           if (this.message === draft) {

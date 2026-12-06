@@ -22,6 +22,8 @@ const context = vm.createContext({
 let source = fs.readFileSync(path.join(mod, 'main.js'), 'utf8').replace(/^import .*;\r?\n/gm, '');
 const icons = fs.readFileSync(path.join(mod, 'icons.js'), 'utf8').replace('export default', 'globalThis.ICONS =');
 vm.runInContext(icons, context);
+const scan = fs.readFileSync(path.join(mod, 'repo-status.js'), 'utf8').replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
+vm.runInContext(scan, context);
 vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, key, directory, watchPath };', context);
 const { Files, icon, prose, key, directory, watchPath } = context.api;
 const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };

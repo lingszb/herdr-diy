@@ -1,3 +1,4 @@
+import { repoStatus } from "./repo-status.js";
 // Combined from cybertron288/herdr-mods file-icons and regally7011/herdr-files-markdown.
 // Local changes: isolated asset paths, inline Markdown only, guarded reads; see NOTICE.
 import { View, div, svg, image } from "gpui-kit";
@@ -88,7 +89,7 @@ export default class Files extends View {
         while (this.context === context) {
           const changed = await watchFolder(root);
           if (!this.current(context)) continue;
-          this.refresh(cx);
+          this.refresh(cx, Date.now());
           // Windows watchers return backslashes; normalize only for local Windows files.
           const normalize = p => watchPath(p, this.on);
           if (this.file && this.isMarkdown && changed.some(p => normalize(p) === normalize(`${root}/${this.file}`) || normalize(p) === normalize(root))) this.show(this.file, cx);
@@ -110,7 +111,7 @@ export default class Files extends View {
     if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
   }
 
-  refresh(cx) {
+  refresh(cx, after = 0) {
     const { cwd, on } = location(), next = key();
     if (next !== this.context?.key) {
       if (this.context) this.saved.set(this.context.key, { folders: this.folders, file: this.file });
@@ -120,7 +121,7 @@ export default class Files extends View {
       this.loading = false;
       if (saved?.file) this.show(saved.file, cx);
     }
-    if (!cwd || this.loading) return;
+    if (!cwd || this.loading || window()?.active === false) return;
     const context = this.context;
     this.loading = true;
     this.limited = false;
@@ -134,10 +135,13 @@ export default class Files extends View {
         const marks = {};
         if (top?.code === 0) {
           // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would refresh again.
-          const status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], { cwd, on }).catch(() => null);
-          if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
+          const root = top.stdout.trim();
+          const scan = await repoStatus(root, on ?? null, { after }, cx, () => this.current(context));
+          if (!scan) return;
+          const { status } = scan;
+          if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean)) {
             const xy = entry.slice(0, 2);
-            marks[`${top.stdout.trim()}/${entry.slice(3)}`] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+            marks[watchPath(`${root}/${entry.slice(3)}`, on)] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
           }
         }
         if (!this.current(context)) return;
@@ -215,7 +219,7 @@ export default class Files extends View {
     if (out.length >= TOTAL || depth > 40) return out;
     for (const entry of this.entries.get(prefix) ?? []) {
       if (out.length >= TOTAL) break;
-      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[`${this.root}/${path}`];
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[watchPath(`${this.root}/${path}`, this.on)];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
         .child(entry.dir ? svg(`${DIR}/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())

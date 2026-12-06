@@ -39,6 +39,7 @@ function load(cwd, { props, saved, home = "/nonexistent", tree, calls = [] } = {
     panes: () => [],
     focused: () => null,
     theme: () => ({}),
+    window: () => null,
     shared: (key) => store.get(key),
     setShared: (key, value) => store.set(key, value),
     run: (name, args) => calls.push([name, args]),
@@ -103,19 +104,22 @@ function load(cwd, { props, saved, home = "/nonexistent", tree, calls = [] } = {
       },
     }),
   };
-  const source = ["settings.js", "file-icons.js", "git/reads.js", "git/repository.js", "views/sidebar.js", "views/diff.js", "views/pane-header.js", "main.js"]
+  const source = ["repo-status.js", "settings.js", "file-icons.js", "git/reads.js", "git/repository.js", "views/sidebar.js", "views/diff.js", "views/pane-header.js", "main.js"]
     .map(read)
     .join("\n");
   const Mod = new Function(...Object.keys(env), source)(...Object.values(env));
   const pending = [];
   const cx = {
     notify() {},
+    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     focus_handle: () => ({}),
     timer: { every() {}, after: (ms, handler) => setTimeout(() => handler(cx), ms) },
     spawn(fn) {
       const p = fn(cx);
       pending.push(p);
-      return p;
+      let done = false;
+      p.then(() => { done = true; }, () => { done = true; });
+      return { is_done: () => done };
     },
   };
   const mod = new Mod();
