@@ -139,6 +139,31 @@ function agents(sort) {
 // Headers and agents in the order drawn.
 const rows = (tree) => find(tree, "ag-list").nodes.map((n) => n.id);
 
+test("agent rows prefer their own live title and fall back to tab and program names", () => {
+  const { h, mod } = agents("grouped");
+  const [codex, claude, pathTitle, genericTitle, noTab] = h.live.agents;
+  Object.assign(codex, {
+    tab_name: "Shared tab", title: "修复 Graph", program: { name: "Codex", key: "codex" },
+  });
+  Object.assign(claude, {
+    tab: codex.tab, tab_name: codex.tab_name, title: "Review API @ v2",
+    program: { name: "Claude Code", key: "claude-code" },
+  });
+  Object.assign(pathTitle, { title: "D:\\repo", tab_name: "Platform tab" });
+  Object.assign(genericTitle, { title: "CODEX", program: { name: "Codex", key: "codex" } });
+  Object.assign(noTab, { tab: "missing", title: "user@host:~/repo", program: { name: "Pi", key: "pi" } });
+  const name = (tree, agent) => strings(find(tree, `ag-${agent.address}`));
+  const tree = mod.render(cx);
+  assert.match(name(tree, codex), /修复 Graph/);
+  assert.match(name(tree, claude), /Review API @ v2/);
+  assert.doesNotMatch(name(tree, claude), /修复 Graph|Shared tab/);
+  assert.match(name(tree, pathTitle), /Platform tab/);
+  assert.match(name(tree, genericTitle), /Notes/);
+  assert.match(name(tree, noTab), /Pi/);
+  claude.title = "Updated Claude session";
+  assert.match(name(mod.render(cx), claude), /Updated Claude session/);
+});
+
 test("name prefixes are ticket-like, in either case when numbered", () => {
   const h = harness("agents");
   load(h, "views/agents.js", "Agents");

@@ -36,24 +36,11 @@ function toggleSidebar() {
   });
 }
 
-const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
-
 function lead(tab, all = panes()) {
   const mine = all.filter((p) => p.tab === tab.id && p.terminal);
   return mine.find((p) => p.program?.agent) ?? mine.find((p) => p.focused) ?? mine[0];
 }
 
-function title(tab, l) {
-  const prog = l?.program?.name;
-  const live = clean(l?.title);
-  const telling =
-    live &&
-    live !== prog &&
-    !/^[~/]|^[A-Za-z]:\\/.test(live) &&
-    !live.includes("@") &&
-    live.toLowerCase() !== l?.program?.key;
-  return tab.name === prog && telling ? live : tab.name;
-}
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 // A sub-agent without a pane isn't in agents(): its raw word, error counting as
 // blocked. It's never done: it reports to its parent, and the parent's done is the news.
@@ -120,12 +107,19 @@ function icon(p, size, color) {
     : image(p.icon).w(size).h(size).flex_none();
 }
 
-// What a row calls an agent: its tab's title, or failing that its own.
+// Use this agent's own terminal title, even when other agents share its tab.
 function agentLabel() {
-  const tabs = spaces().flatMap((s) => s.tabs);
+  const tabs = new Map(spaces().flatMap((s) => s.tabs.map((tab) => [tab.id, tab.name])));
   return (a) => {
-    const tab = tabs.find((candidate) => candidate.id === a.tab);
-    return tab ? title(tab, lead(tab)) : a.title || a.program?.name || "";
+    const title = (a.title ?? "").trim();
+    const name = title.toLowerCase();
+    const meaningful =
+      /[\p{L}\p{N}]/u.test(title) &&
+      !/^(?:[~\\/]|[A-Za-z]:[\\/])/.test(title) &&
+      !/^[^\s@]+@[^\s@]+(?::|$)/.test(title) &&
+      name !== a.program?.name?.toLowerCase() &&
+      name !== a.program?.key?.toLowerCase();
+    return (meaningful && title) || a.tab_name?.trim() || tabs.get(a.tab)?.trim() || a.program?.name || "";
   };
 }
 
@@ -660,12 +654,10 @@ export class Agents {
       .child(pic);
   }
 
-  // The tab's title, then quietly its space; nested under its space's row, its program.
+  // The agent's title, followed by its space or program.
   agentName(a, view, t) {
-    const label = view.label(a);
+    const name = view.label(a);
     const namesSpace = !view.nested;
-    // A row is its tab's title, as Herdr's tab bar shows it; the icon says which agent.
-    const name = a.tab_name || label;
     const prog = a.program?.name;
     const idle = a.status === "idle" && !a.focused;
     return h_flex()
