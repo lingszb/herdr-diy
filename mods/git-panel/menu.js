@@ -90,7 +90,6 @@ export function branchRow(v, b, t) {
     .items_center()
     .cursor_pointer()
     .when(current, (e) => e.bg(alpha(t.accent, "18")))
-    .hover((s) => s.bg(t.hover))
     .child(
       div()
         .w(14)

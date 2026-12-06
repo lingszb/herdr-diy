@@ -154,7 +154,6 @@ export function commitRow(v, row, t) {
     .border_color(picked ? t.accent : alpha(t.accent, "00"))
     .when(current && !picked, (e) => e.bg(alpha(t.accent, "26")))
     .when(picked, (e) => e.bg(t.selected))
-    .hover((s) => s.bg(t.hover))
     .child(drawLanes(v, row, t))
     .children(refs.slice(0, 3).map((r) => refChip(v, r, t)))
     .when(refs.length > 3, (e) =>
