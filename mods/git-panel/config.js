@@ -131,6 +131,9 @@ export function parseConfig(text) {
 export function resetConfig(v) {
   v.cfg = [];
   v.cfgRows = null;
+  v.cfgReadAt = 0;
+  v.cfgLoading = null;
+  v.cfgReadAgain = false;
   v.cfgError = null;
   v.cfgSig = null;
 }
@@ -138,7 +141,6 @@ export function resetConfig(v) {
 export function initConfig(v) {
   v.cfgScope = CONFIG_SCOPES.some(([id]) => id === props()?.scope) ? props().scope : "all";
   v.cfgFind = "";
-  v.cfgLoading = false;
   resetConfig(v);
   v.cfgInput = InputState.new({ placeholder: "Filter settings" });
   v.cfgInput.on("change", (_e, cx) => {
@@ -154,13 +156,17 @@ export function setConfigScope(v, scope, cx) {
 }
 
 // Re-reads the configuration; the view is only repainted when the output changed.
-export function loadConfig(v, cx) {
-  // cfgLoading holds the context being read, so a repo switch is not held up by a stale read.
-  if (v.cfgLoading === (v.context ?? null) || !v.root) return;
+export function loadConfig(v, cx, followUp = false) {
+  if (!v.root) return;
+  if (v.cfgLoading) {
+    v.cfgReadAgain ||= followUp;
+    return;
+  }
   const context = v.context,
     root = v.root,
     on = v.on;
-  v.cfgLoading = context;
+  const read = v.cfgLoading = {};
+  v.cfgReadAt = Date.now();
   cx.spawn(async (cx) => {
     let changed = false;
     try {
@@ -169,7 +175,7 @@ export function loadConfig(v, cx) {
         on,
         timeout: 30000,
       });
-      if (v.context !== context) return;
+      if (v.context !== context || v.cfgLoading !== read) return;
       if (r.code !== 0)
         throw new Error(r.stderr.trim().split("\n").slice(-3).join("\n") || `git exited with ${r.code}`);
       if (r.stdout !== v.cfgSig || v.cfgError) {
@@ -179,14 +185,20 @@ export function loadConfig(v, cx) {
         changed = true;
       }
     } catch (e) {
-      if (v.context === context) {
+      if (v.context === context && v.cfgLoading === read) {
         v.cfg = [];
         v.cfgSig = null;
         v.cfgError = String(e?.message ?? e);
         changed = true;
       }
     } finally {
-      if (v.cfgLoading === context) v.cfgLoading = false;
+      if (v.cfgLoading === read) {
+        v.cfgLoading = null;
+        if (v.cfgReadAgain) {
+          v.cfgReadAgain = false;
+          if (v.tab === "config") loadConfig(v, cx);
+        }
+      }
       if (changed) cx.notify();
     }
   });

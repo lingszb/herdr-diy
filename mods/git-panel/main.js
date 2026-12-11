@@ -146,7 +146,7 @@ export default class GitPanel extends View {
       for (const k of CACHED) this[k] = hit[k];
     }
     this.refresh(cx);
-    cx.timer.every(5000, (cx) => this.refresh(cx));
+    cx.timer.every(5000, (cx) => this.refresh(cx, false, "poll"));
   }
 
   // props().folder pins the graph to one folder (a pane or tab opened for a repo); otherwise it follows the focused terminal.
@@ -164,25 +164,36 @@ export default class GitPanel extends View {
     cx.spawn(async (cx) => {
       try {
         while (this.watched === root) {
-          await watchFolder(root);
-          if (this.watched === root) this.refresh(cx);
+          const watch = this.folderWatch = watchFolder(root);
+          const paths = await watch;
+          if (this.watched !== root) return;
+          if (!paths.length) {
+            this.watched = null;
+            return;
+          }
+          if (this.tab !== "config" || paths.some(path => {
+            const normalized = path.replace(/\\/g, "/").replace(/^\/\/\?\//, "").toLowerCase();
+            return normalized === root.replace(/\\/g, "/").toLowerCase() ||
+              /\/\.git\/(?:config|config\.worktree)$/.test(normalized);
+          })) this.refresh(cx, false, "watch");
         }
       } catch {
-        this.watched = null;
+        if (this.watched === root) this.watched = null;
       }
     });
   }
 
-  refresh(cx, force = false) {
+  refresh(cx, force = false, source = "manual") {
     if (this.loading || this.busy) {
       // A write or pagination needs a follow-up read even if an earlier refresh is still running.
-      if (force) this.refreshPending = true;
+      if (force || source === "tab") this.refreshPending = true;
       return;
     }
     this.refreshPending = false;
     const { cwd, on } = this.where(),
       context = this.ctx();
     if (context !== this.context) {
+      this.folderWatch?.cancel?.();
       this.context = context;
       this.root = null;
       this.rows = [];
@@ -207,6 +218,11 @@ export default class GitPanel extends View {
       force = true;
     }
     if (!cwd) return;
+    if (this.root && this.tab !== "graph") {
+      this.watch(this.root, cx);
+      this.refreshTab(cx, force, source);
+      return;
+    }
     const limit = this.limit;
     this.loading = true;
     cx.spawn(async (cx) => {
@@ -225,8 +241,16 @@ export default class GitPanel extends View {
           changed = true;
           return;
         }
-        const root = top.stdout.trim(),
-          git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+        const root = top.stdout.trim();
+        if (this.tab !== "graph") {
+          this.root = root;
+          this.on = on;
+          this.watch(root, cx);
+          this.refreshTab(cx, force, source);
+          changed = true;
+          return;
+        }
+        const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
         const [refs, st, info] = await Promise.all([
           git(["for-each-ref", "--format=%(objectname) %(refname)"]),
           // Like the probe below, a failed status only hides the pill, never the graph.
@@ -340,12 +364,16 @@ export default class GitPanel extends View {
           return;
         }
         if (changed) cx.notify();
-        if (this.tab === "prs") loadPrs(this, cx);
-        if (this.tab === "config") loadConfig(this, cx);
-        if (this.tab === "refs") loadRefs(this, cx);
         if (this.tab === "graph") loadCurrentPr(this, cx);
       }
     });
+  }
+
+  refreshTab(cx, force, source) {
+    if (this.tab === "config" && (force || source !== "poll" || Date.now() - (this.cfgReadAt ?? 0) >= 60000))
+      loadConfig(this, cx, force || source === "watch");
+    if (this.tab === "refs") loadRefs(this, cx, force);
+    if (this.tab === "prs") loadPrs(this, cx, force);
   }
 
   setTab(tab, cx) {
@@ -355,13 +383,12 @@ export default class GitPanel extends View {
     if (this.sel && (tab === "refs" || this.tab === "refs")) this.clearSel();
     this.tab = LAST_TAB = tab;
     this.menu = false;
+    if (tab === "refs" && this.refsReads?.[this.refsSection]) this.refsReads[this.refsSection].progressChecked = false;
     if (tab === "prs") {
       this.prUsed = true;
       loadPrs(this, cx);
     }
-    if (tab === "config") loadConfig(this, cx);
-    if (tab === "refs") loadRefs(this, cx);
-    if (tab === "graph") loadCurrentPr(this, cx);
+    this.refresh(cx, false, "tab");
     cx.notify();
   }
 

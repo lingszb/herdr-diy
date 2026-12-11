@@ -34,6 +34,55 @@ test('Config reuses rows while scrolling and preserves identity when filtering d
   assert.equal(displayRows(v).count, 1);
 });
 
+test('Config polls only after a minute and refreshes immediately for a local config event', async () => {
+  const calls = [];
+  let now = 80000;
+  const paths = [['C:\\repo\\README.md'], ['\\\\?\\C:\\repo\\.git\\config'], []];
+  const { GitPanel } = load('main.js', 'GitPanel', {
+    View: class {}, Date: { now: () => now }, watchFolder: async () => paths.shift(),
+    loadConfig: (_v, _cx, followUp) => calls.push(followUp),
+  });
+  const panel = Object.assign(new GitPanel(), { tab: 'config', cfgReadAt: 30000 });
+  panel.refreshTab({}, false, 'poll');
+  assert.deepEqual(calls, []);
+  now = 90000;
+  panel.refreshTab({}, false, 'poll');
+  panel.refresh = (_cx, force, source) => panel.refreshTab({}, force, source);
+  let task;
+  panel.watch('C:/repo', { spawn(fn) { task = fn({}); } });
+  await task;
+  assert.deepEqual(calls, [false, true]);
+});
+
+test('Refs loads only the active section and keeps pending reads isolated', async () => {
+  const calls = [], tasks = [], replies = [];
+  const { loadRefs, resetRefs, setRefsSection } = load('refs.js', 'loadRefs, resetRefs, setRefsSection', {
+    READ: [], exec: (_command, args) => {
+      calls.push(args);
+      return new Promise(resolve => replies.push(resolve));
+    },
+    inProgress: async () => null,
+  });
+  const panel = { root: 'repo', context: 'test', tab: 'refs', refsSection: 'branches' };
+  resetRefs(panel);
+  const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
+  const result = stdout => ({ code: 0, stdout, stderr: '' });
+  loadRefs(panel, cx);
+  setRefsSection(panel, 'tags', cx);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.slice(0, 2).every(args => args.at(-1) === 'refs/heads'));
+  assert.equal(calls[2].at(-1), 'refs/tags');
+  replies[2](result('release\x1fabc\x1fcommit\x1fnow\x1fRelease'));
+  await tasks[1];
+  assert.equal(panel.refsReads.tags.progressChecked, true);
+  assert.equal(panel.refsReads.branches.progressChecked, undefined);
+  replies[0](result(''));
+  replies[1](result(''));
+  await tasks[0];
+  assert.equal(panel.refs.tags[0].name, 'release');
+  assert.equal(panel.refsSection, 'tags');
+});
+
 test('GitHub UTF-8 octal paths map to the real Unicode PR filename', () => {
   const name = '中文 [测试].md';
   const diff = `diff --git ${quoted('a/' + name)} ${quoted('b/' + name)}\n--- /dev/null\n+++ ${quoted('b/' + name)}\t\n@@ -0,0 +1 @@\n+你好`;

@@ -10,6 +10,7 @@ import { v_flex, h_flex, InputState, Scrollbar, v_virtual_list } from "gpui-base
 import { exec } from "herdr";
 import { READ, ROW, alpha, guarded } from "./shared.js";
 import { switchBranch } from "./ops.js";
+import { inProgress, parseStatus } from "./status.js";
 
 export const SECTIONS = [
   ["branches", "Branches"],
@@ -122,14 +123,14 @@ function toggleBranch(v, name, cx) {
   if (v.refsBranch === name) name = null;
   v.refsBranch = name;
   if (v.armed?.startsWith("del:")) v.armed = null;
+  loadRefs(v, cx);
   v.branchName.set_value("");
   cx.notify();
 }
 
 export function resetRefs(v) {
   v.refs = { branches: [], tags: [], stashes: [], reflog: [] };
-  v.refsError = null;
-  v.refsSig = null;
+  v.refsReads = Object.create(null);
   /** @type {string | null} the branch open under Branches (its rename and delete bar) */
   v.refsBranch = null;
   /** @type {string | null} the stash entry (`stash@{n}`) open under Stashes; two entries can hold the same commit */
@@ -138,7 +139,6 @@ export function resetRefs(v) {
 
 export function initRefs(v) {
   v.refsSection = "branches";
-  v.refsLoading = false;
   v.stashMsg = InputState.new({ placeholder: "Stash message (optional)" });
   v.branchName = InputState.new({ placeholder: "New branch name" });
   resetRefs(v);
@@ -147,71 +147,105 @@ export function initRefs(v) {
 export function setRefsSection(v, section, cx) {
   if (v.refsSection === section) return;
   v.refsSection = section;
+  if (v.refsReads[section]) v.refsReads[section].progressChecked = false;
   // A stash is the only commit that can be open here, and only under Stashes; a branch only under Branches.
   if (v.sel) v.clearSel();
   v.refsBranch = null;
   if (v.armed?.startsWith("del:")) v.armed = null;
+  loadRefs(v, cx);
   cx.notify();
 }
 
-// Re-reads the lists; the view is only repainted when the output changed.
+// Load only the visible section. Each section keeps its own result, error and in-flight read.
 export function loadRefs(v, cx, force = false) {
-  // refsLoading holds the context being read, so a repo switch is not held up by a stale read.
-  if (v.refsLoading === (v.context ?? null) || !v.root) return;
-  const context = v.context,
-    root = v.root,
-    on = v.on;
-  v.refsLoading = context;
+  if (!v.root) return;
+  const { context, root, on, refsSection: section, refsReads } = v;
+  const state = refsReads[section] ??= {};
+  if (state.loading) {
+    state.pending ||= force;
+    return;
+  }
+  state.loading = true;
   cx.spawn(async (cx) => {
     let changed = false;
     try {
       const git = (args) => exec("git", [...READ, ...args], { cwd: root, on, timeout: 30000 });
-      const [branches, merged, tags, stashes, reflog] = await Promise.all([
-        git(["for-each-ref", "--sort=-committerdate", `--format=${BRANCH_FORMAT}`, "refs/heads"]),
-        git(["for-each-ref", "--merged", "HEAD", "--format=%(refname:lstrip=2)", "refs/heads"]),
-        git(["for-each-ref", "--sort=-creatordate", `--format=${TAG_FORMAT}`, "refs/tags"]),
-        git(["stash", "list", "-n", "100", "--format=%gd%x1f%H%x1f%cr%x1f%gs"]),
-        git(["reflog", "-n", "100", "--format=%H%x1f%gd%x1f%gs%x1f%cr"]),
+      const [results, progress, work] = await Promise.all([
+        readRefsSection(section, git),
+        inProgress(git, root, on).catch(() => null),
+        section === "stashes"
+          ? git(["status", "--porcelain=v2", "-z", "--no-renames"]).catch(() => null)
+          : null,
       ]);
-      if (v.context !== context) return;
-      // Without any commit `merged` and `reflog` fail; that is an empty list, not an error. Only the
-      // branch and tag reads must succeed.
-      for (const r of [branches, tags])
-        if (r.code !== 0)
-          throw new Error(r.stderr.trim().split("\n").slice(-3).join("\n") || `git exited with ${r.code}`);
-      const sig = [branches, merged, tags, stashes, reflog].map((r) => (r.code === 0 ? r.stdout : "")).join("\0");
-      if (force || sig !== v.refsSig || v.refsError) {
-        v.refs = {
-          branches: parseBranches(branches.stdout, new Set(lines(merged.code === 0 ? merged.stdout : ""))),
-          tags: parseTags(tags.stdout),
-          stashes: stashes.code === 0 ? parseStashes(stashes.stdout) : [],
-          reflog: reflog.code === 0 ? parseReflog(reflog.stdout) : [],
-        };
-        v.refsSig = sig;
-        v.refsError = null;
-        changed = true;
-        // An open branch or stash that no longer exists would show a stale bar or diff.
-        if (v.refsBranch && !v.refs.branches.some((b) => b.name === v.refsBranch)) v.refsBranch = null;
-        if (v.sel && v.tab === "refs") {
-          // The open entry may have moved to another index (a stash was pushed or dropped): follow its commit.
-          const same = v.refs.stashes.find((s) => s.ref === v.refsStash && s.hash === v.sel);
-          const moved = same ?? v.refs.stashes.find((s) => s.hash === v.sel);
-          if (moved) v.refsStash = moved.ref;
-          else v.clearSel();
+      if (v.context !== context || v.refsReads !== refsReads) return;
+      if (v.tab === "refs" && v.refsSection === section) {
+        state.progressChecked = true;
+        const label = progress?.label ?? null;
+        const id = progress?.id ?? "";
+        if (v.inprog !== label || v.inprogId !== id) {
+          v.inprog = label;
+          v.inprogId = id;
+          if (v.armed?.startsWith("abort:")) v.armed = null;
+          changed = true;
+        }
+        if (section === "stashes") {
+          const next = work?.code === 0 ? parseStatus(work.stdout) : null;
+          changed ||= v.work?.changed !== next?.changed || v.work?.conflicts !== next?.conflicts;
+          v.work = next;
         }
       }
-    } catch (e) {
-      if (v.context === context) {
-        resetRefs(v);
-        if (v.sel && v.tab === "refs") v.clearSel();
-        v.refsError = String(e?.message ?? e);
-        changed = true;
+      const sig = JSON.stringify(results);
+      if (sig === state.sig && !state.error) return;
+      v.refs[section] = results;
+      state.sig = sig;
+      state.error = null;
+      changed = true;
+      if (section === "branches" && v.refsBranch && !results.some(b => b.name === v.refsBranch)) v.refsBranch = null;
+      if (section === "stashes" && v.sel && v.tab === "refs" && v.refsSection === section) {
+        const moved = results.find(s => s.ref === v.refsStash && s.hash === v.sel) ?? results.find(s => s.hash === v.sel);
+        if (moved) v.refsStash = moved.ref;
+        else v.clearSel();
+      }
+    } catch (error) {
+      if (v.context !== context || v.refsReads !== refsReads) return;
+      v.refs[section] = [];
+      state.error = String(error?.message ?? error);
+      changed = true;
+      if (v.tab === "refs" && v.refsSection === section) {
+        if (section === "branches") v.refsBranch = null;
+        if (section === "stashes" && v.sel) v.clearSel();
       }
     } finally {
-      if (v.refsLoading === context) v.refsLoading = false;
+      state.loading = false;
+      if (state.pending && v.refsReads === refsReads && v.tab === "refs" && v.refsSection === section) {
+        state.pending = false;
+        loadRefs(v, cx, true);
+      }
       if (changed) cx.notify();
     }
   });
+}
+
+async function readRefsSection(section, git) {
+  if (section === "branches") {
+    const [branches, merged] = await Promise.all([
+      git(["for-each-ref", "--sort=-committerdate", `--format=${BRANCH_FORMAT}`, "refs/heads"]),
+      git(["for-each-ref", "--merged", "HEAD", "--format=%(refname:lstrip=2)", "refs/heads"]),
+    ]);
+    if (branches.code !== 0) throw new Error(branches.stderr.trim() || `git exited with ${branches.code}`);
+    return parseBranches(branches.stdout, new Set(lines(merged.code === 0 ? merged.stdout : "")));
+  }
+  if (section === "tags") {
+    const tags = await git(["for-each-ref", "--sort=-creatordate", `--format=${TAG_FORMAT}`, "refs/tags"]);
+    if (tags.code !== 0) throw new Error(tags.stderr.trim() || `git exited with ${tags.code}`);
+    return parseTags(tags.stdout);
+  }
+  if (section === "stashes") {
+    const stashes = await git(["stash", "list", "-n", "100", "--format=%gd%x1f%H%x1f%cr%x1f%gs"]);
+    return stashes.code === 0 ? parseStashes(stashes.stdout) : [];
+  }
+  const reflog = await git(["reflog", "-n", "100", "--format=%H%x1f%gd%x1f%gs%x1f%cr"]);
+  return reflog.code === 0 ? parseReflog(reflog.stdout) : [];
 }
 
 const HASH = /^[0-9a-f]{40,64}$/,
@@ -344,12 +378,9 @@ export function refsToolbar(v, t) {
     v.button(
       "gg-refs-reload",
       "Reload",
-      (cx) => {
-        v.refsSig = null;
-        loadRefs(v, cx, true);
-      },
+      (cx) => loadRefs(v, cx, true),
       t,
-      { disabled: Boolean(v.refsLoading) || !v.root, icon: "reload" },
+      { disabled: Boolean(v.refsReads[v.refsSection]?.loading) || !v.root, icon: "reload" },
     ),
   ];
 }
@@ -592,9 +623,9 @@ function branchBar(v, t, mono, b) {
 
 export function refsPanel(v, t, mono) {
   const section = v.refsSection,
-    items = v.refs[section];
+    items = v.refs[section], state = v.refsReads[section];
   const empty =
-    v.refsError ?? (!v.root ? "Not a git repository" : v.refsLoading && !items.length ? "Loading…" : EMPTY[section]);
+    state?.error ?? (!v.root ? "Not a git repository" : state?.loading && !items.length ? "Loading…" : EMPTY[section]);
   const open = section === "stashes" && v.sel ? items.find((s) => s.ref === v.refsStash && s.hash === v.sel) : null;
   const openBranch = section === "branches" && v.refsBranch ? items.find((b) => b.name === v.refsBranch) : null;
   // Two stash entries can hold the same commit (`git stash store`), so a stash is keyed by its entry, `stash@{n}`.
@@ -640,7 +671,7 @@ export function refsPanel(v, t, mono) {
                 : list,
         )
         .child(Scrollbar.vertical(`gg-refs-list-${section}`).viewport_from_layout().absolute().inset_0())
-        .when(!items.length, (e) => e.child(v.emptyState(empty, v.refsError ? t.ansi1 : t.dim, t))),
+        .when(!items.length, (e) => e.child(v.emptyState(empty, state?.error ? t.ansi1 : t.dim, t))),
     )
     .child(
       h_flex()

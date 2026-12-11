@@ -275,7 +275,8 @@ export function renderPanel(v, cx) {
     .child(tabsRow(v, t))
     .child(toolbarRow(v, t))
     .when(Boolean(v.busy || v.note), (e) => e.child(noteBar(v, t)))
-    .when(Boolean(v.inprog), (e) => e.child(progressBanner(v, t)))
+    .when(Boolean(v.inprog) && (graph || (v.tab === "refs" && v.refsReads[v.refsSection]?.progressChecked)),
+      (e) => e.child(progressBanner(v, t)))
     .when(graph, (e) => e.child(commitList(v, t)))
     .when(v.tab === "prs", (e) => e.child(prPanel(v, t, mono)))
     .when(v.tab === "refs", (e) => e.child(refsPanel(v, t, mono)))

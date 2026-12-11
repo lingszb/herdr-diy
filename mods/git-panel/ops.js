@@ -130,6 +130,8 @@ export function confirmAction(v, key, cx) {
 // Why a guarded write must not run now, or null. A merge, rebase, cherry-pick, revert or patch in
 // progress would be tangled up with it.
 export function writeBlock(v) {
+  if (v.tab === "refs" && !v.refsReads?.[v.refsSection]?.progressChecked)
+    return "Reading repository state. Try again when Refs finishes loading.";
   if (!v.inprog) return null;
   return ABORT[v.inprog]
     ? `${v.inprog}: finish it in a terminal, or use Abort in the banner, first`
