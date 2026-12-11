@@ -150,12 +150,11 @@ export function commitRow(v, row, t) {
     .pr(10)
     .gap(6)
     .items_center()
-    .cursor_pointer()
     .border_l(2)
     .border_color(picked ? t.accent : alpha(t.accent, "00"))
     .when(current && !picked, (e) => e.bg(alpha(t.accent, "26")))
     .when(picked, (e) => e.bg(t.selected))
-    .hover((s) => s.bg(t.hover))
+    .when(!v.menu, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
     .child(drawLanes(v, row, t))
     .children(refs.slice(0, 3).map((r) => refChip(v, r, t)))
     .when(refs.length > 3, (e) =>

@@ -198,6 +198,29 @@ test('The open branch menu owns the click over the commit list', () => {
   assert.equal(typeof commitClick, 'function');
 });
 
+test('Graph keeps selection styling and suppresses row hover while the branch menu is open', () => {
+  const calls = [];
+  const element = new Proxy({}, {
+    get: (_target, key) => key === 'when'
+      ? (condition, build) => condition ? build(element) : element
+      : (...args) => { calls.push([key, ...args]); return element; },
+  });
+  const { commitRow } = load('graph.js', 'commitRow', {
+    div: () => element, h_flex: () => element, commitRefs: () => [],
+    ROW: 28, LANE: 16, MAX_LANES: 0, alpha: () => 'border',
+  });
+  const row = { c: { hash: 'abc', parents: [] }, lane: 0, before: [], after: [], joins: [], links: [] };
+  const view = { sel: 'abc', menu: true };
+  commitRow(view, row, { selected: 'selected' });
+  assert.ok(calls.some(([key, value]) => key === 'bg' && value === 'selected'));
+  assert.ok(!calls.some(([key]) => key === 'hover' || key === 'cursor_pointer'));
+  calls.length = 0;
+  view.menu = false;
+  commitRow(view, row, {});
+  assert.ok(calls.some(([key]) => key === 'hover'));
+  assert.ok(calls.some(([key]) => key === 'cursor_pointer'));
+});
+
 test('The branch overlay consumes wheel events after its native list can scroll', () => {
   let wheel;
   const element = new Proxy({}, {
