@@ -17,7 +17,13 @@ const context = vm.createContext({
   settings: () => ({ dark: true, font_family: 'Consolas' }), theme: () => ({}),
   readTextFile: () => new Promise(resolve => reads.push(resolve)),
   EditorState: { new: options => ({ ...options, release() { this.released = true; } }) },
-  exec: async (command, args) => ({ code: 0, stdout: execFileSync(command, args, { encoding: 'utf8' }) }),
+  exec: async (command, args) => {
+    try { return { code: 0, stdout: execFileSync(command, args, { encoding: 'utf8', stdio: 'pipe' }) }; }
+    catch (error) {
+      if (typeof error.status !== 'number') throw error;
+      return { code: error.status, stdout: error.stdout, stderr: error.stderr };
+    }
+  },
 });
 let source = fs.readFileSync(path.join(mod, 'main.js'), 'utf8').replace(/^import .*;\r?\n/gm, '');
 const icons = fs.readFileSync(path.join(mod, 'icons.js'), 'utf8').replace('export default', 'globalThis.ICONS =');
@@ -72,6 +78,16 @@ function view() {
   }
   const entries = await directory(cwd, null);
   assert(entries.some(e => e.name === '中文说明.md' && !e.dir), 'Unicode, spaces and apostrophes must survive Windows listing');
+  assert.equal(await directory(path.join(cwd, 'no-such-directory'), null), null);
+  const removed = view();
+  removed.folders = new Set(['shaders', 'shaders/nested', 'docs']);
+  removed.entries = new Map([['shaders', []], ['shaders/nested', []]]);
+  removed.applyFolder('', removed.context, [{ name: 'docs', dir: true }]);
+  assert.deepEqual([...removed.folders], ['docs']);
+  assert.equal(removed.entries.has('shaders/nested'), false);
+  await removed.loadFolder('docs', removed.context);
+  assert.equal(removed.folders.has('docs'), false);
+  assert.equal(removed.entries.get('').length, 0);
   const v = view();
   v.show('a.md', cx); v.show('b.ts', cx); v.show('a.md', cx);
   const [oldA, b, newA] = reads.splice(0);

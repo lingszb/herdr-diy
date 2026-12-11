@@ -75,7 +75,8 @@ async function directory(path, on) {
     // Links keep directory attributes even when dangling; check their target.
     // Other reparse points (OneDrive's folders) have no LinkType and are folders.
     // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
-    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
+    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) try { @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } catch [System.Management.Automation.ItemNotFoundException] { exit 3 } } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
+    if (r.code === 3) return null;
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
@@ -160,6 +161,24 @@ export default class Files extends View {
 
   applyFolder(path, context, entries) {
     if (!this.current(context) || (path && !this.folders.has(path))) return;
+    if (entries === null) {
+      this.forgetFolder(path);
+      if (!path) throw new Error("This folder is no longer available");
+      const split = path.lastIndexOf("/");
+      const parent = split < 0 ? "" : path.slice(0, split);
+      const name = path.slice(split + 1);
+      const siblings = this.entries.get(parent);
+      if (siblings) this.entries.set(parent, siblings.filter(entry => entry.name !== name));
+      return;
+    }
+    if (entries.length <= PER_FOLDER) {
+      const children = new Set(entries.filter(entry => entry.dir).map(entry => entry.name));
+      for (const folder of this.folders) {
+        const split = folder.lastIndexOf("/");
+        const parent = split < 0 ? "" : folder.slice(0, split);
+        if (parent === path && !children.has(folder.slice(split + 1))) this.forgetFolder(folder);
+      }
+    }
     const used = [...this.entries.entries()].filter(([p]) => p !== path).reduce((n, [, e]) => n + e.length, 0);
     this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
     this.treeSnapshot = null;
@@ -247,13 +266,21 @@ export default class Files extends View {
     });
   }
 
-  toggle(path, cx) {
+  forgetFolder(path) {
     this.treeSnapshot = null;
-    if (this.folders.has(path)) {
-      for (const folder of [...this.folders]) if (folder === path || folder.startsWith(path + "/")) {
+    for (const folder of this.folders) {
+      if (!path || folder === path || folder.startsWith(path + "/")) {
         this.folders.delete(folder);
         this.entries.delete(folder);
       }
+    }
+    if (!path) this.entries.delete("");
+  }
+
+  toggle(path, cx) {
+    this.treeSnapshot = null;
+    if (this.folders.has(path)) {
+      this.forgetFolder(path);
     } else {
       this.folders.add(path);
       if (!this.entries.has(path) && !this.pending.has(path)) {
