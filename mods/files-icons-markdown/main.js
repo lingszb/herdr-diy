@@ -326,7 +326,10 @@ export default class Files extends View {
 
   row({ entry, path, depth, open }, t, dark) {
     const mark = this.marks[watchPath(`${this.root}/${path}`, this.on)];
-    return h_flex().h(28).w_full().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
+    // The list key identifies click targets. Give the styled element its own
+    // stable identity so GPUI can update hover as the pointer enters or leaves.
+    return h_flex().id(`file-row-${path}`).h(28).w_full().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7)
+      .cursor_pointer().hover(s => s.bg(t.hover))
       .when(path === this.selected, el => el.bg(t.selected))
       .child(entry.dir ? svg(`${DIR}/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
       .child(image(icon(path, entry.dir, open, dark)).size(16).flex_none())
