@@ -24,8 +24,8 @@ const icons = fs.readFileSync(path.join(mod, 'icons.js'), 'utf8').replace('expor
 vm.runInContext(icons, context);
 const scan = fs.readFileSync(path.join(mod, 'repo-status.js'), 'utf8').replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
 vm.runInContext(scan, context);
-vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, key, directory, watchPath };', context);
-const { Files, icon, prose, key, directory, watchPath } = context.api;
+vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, key, directory, watchPath, absolutePath, markdownTarget };', context);
+const { Files, icon, prose, key, directory, watchPath, absolutePath, markdownTarget } = context.api;
 const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
 async function flush() { await Promise.all(tasks.splice(0)); }
 function view() {
@@ -39,6 +39,28 @@ function view() {
   assert.equal(watchPath('\\\\?\\D:\\中文\\README.md', null), 'd:/中文/readme.md');
   assert.equal(watchPath('\\\\?\\UNC\\server\\Share\\说明.md', null), '//server/share/说明.md');
   assert.equal(watchPath('/repo/README.md', 'linux'), '/repo/README.md');
+  assert.equal(absolutePath('C:\\', '中文 File.md', true), 'C:\\中文 File.md');
+  assert.equal(absolutePath('\\\\server\\share\\', 'docs/File.md', true), '\\\\server\\share\\docs\\File.md');
+  assert.equal(absolutePath('/repo/', 'Docs/ReadMe.md', false), '/repo/Docs/ReadMe.md');
+  assert.equal(markdownTarget('docs/intro.md', '../%E4%B8%AD%E6%96%87.md#heading'), '中文.md');
+  for (const path of ['../../outside.md', '%2Fetc/passwd', 'file:///outside.md', '#heading', '%ZZ']) {
+    assert.equal(markdownTarget('docs/intro.md', path), null, path);
+  }
+  const keyboard = view();
+  const visible = [
+    { path: 'docs', entry: { dir: true }, depth: 0, open: true },
+    { path: 'docs/intro.md', entry: { dir: false }, depth: 1, open: false },
+  ];
+  let scrollIndex;
+  keyboard.scroll = { scroll_to_item: index => { scrollIndex = index; } };
+  const keyboardContext = { ...cx, stop_propagation() {} };
+  keyboard.treeKey({ key: 'down' }, visible, keyboardContext);
+  assert.equal(keyboard.selected, 'docs');
+  keyboard.treeKey({ key: 'right' }, visible, keyboardContext);
+  assert.equal(keyboard.selected, 'docs/intro.md');
+  assert.equal(scrollIndex, 1);
+  keyboard.treeKey({ key: 'left' }, visible, keyboardContext);
+  assert.equal(keyboard.selected, 'docs');
   for (const dark of [true, false]) {
     for (const [name, dir] of [['app.ts', false], ['package.json', false], ['README.md', false], ['src', true], ['.github/workflows', true], ['unknown', false]]) {
       for (const open of [false, true]) {
