@@ -14,6 +14,26 @@ const logHelpers = load('log.js', 'FORMAT, parseLog, layout, commitRefs, matches
 const { parseLog, layout, commitRefs, matches } = logHelpers;
 const quoted = value => '"' + [...Buffer.from(value)].map(byte => byte >= 128 ? '\\' + byte.toString(8) : String.fromCharCode(byte)).join('') + '"';
 
+test('Config reuses rows while scrolling and preserves identity when filtering duplicates', () => {
+  const { displayRows } = load('config.js', 'displayRows');
+  const cfg = [
+    { section: 'remote', scope: 'local', key: 'remote.origin.url', value: 'a', origin: 'repo' },
+    { section: 'core', scope: 'system', key: 'core.editor', value: 'one', origin: 'system' },
+    { section: 'core', scope: 'local', key: 'core.editor', value: 'two', origin: 'repo' },
+  ];
+  const v = { cfg, cfgScope: 'all', cfgFind: '' };
+  const all = displayRows(v);
+  assert.equal(displayRows(v), all);
+  assert.deepEqual(all.rows.map(r => r.head ?? r.value), ['core', 'one', 'two', 'remote', 'a']);
+  assert.equal(new Set(all.rows.map(r => r.id)).size, all.rows.length);
+  v.cfgFind = 'two';
+  assert.deepEqual(displayRows(v).rows.map(r => r.id), [all.rows[0].id, all.rows[2].id]);
+  v.cfgScope = 'global';
+  assert.equal(displayRows(v).count, 0);
+  v.cfg = [{ ...cfg[2], scope: 'global' }];
+  assert.equal(displayRows(v).count, 1);
+});
+
 test('GitHub UTF-8 octal paths map to the real Unicode PR filename', () => {
   const name = '中文 [测试].md';
   const diff = `diff --git ${quoted('a/' + name)} ${quoted('b/' + name)}\n--- /dev/null\n+++ ${quoted('b/' + name)}\t\n@@ -0,0 +1 @@\n+你好`;

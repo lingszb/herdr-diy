@@ -130,6 +130,7 @@ export function parseConfig(text) {
 
 export function resetConfig(v) {
   v.cfg = [];
+  v.cfgRows = null;
   v.cfgError = null;
   v.cfgSig = null;
 }
@@ -231,29 +232,27 @@ const SCOPE_TONE = (t, s) =>
 
 // Settings of the chosen scope that match the filter, with a heading row before each section.
 function displayRows(v) {
+  const { cfg, cfgScope, cfgFind } = v;
+  const cached = v.cfgRows;
+  if (cached?.cfg === cfg && cached.scope === cfgScope && cached.find === cfgFind) return cached;
   const rows = [];
   let section = null;
-  const entries = v.cfg
-    .filter((e) => v.cfgScope === "all" || e.scope === v.cfgScope)
-    .filter(
-      (e) =>
-        !v.cfgFind ||
-        e.key.toLowerCase().includes(v.cfgFind) ||
-        e.value.toLowerCase().includes(v.cfgFind) ||
-        e.origin.toLowerCase().includes(v.cfgFind),
-    )
-    // Stable sort: sections alphabetical, keys keep git's order within a section.
-    .map((e, i) => [e, i])
-    .sort((a, b) => (a[0].section < b[0].section ? -1 : a[0].section > b[0].section ? 1 : a[1] - b[1]))
-    .map(([e]) => e);
+  const entries = [];
+  for (const [index, e] of cfg.entries()) {
+    if (cfgScope !== "all" && e.scope !== cfgScope) continue;
+    if (cfgFind && ![e.key, e.value, e.origin].some(text => text.toLowerCase().includes(cfgFind))) continue;
+    entries.push({ ...e, id: `setting-${index}-${e.key}` });
+  }
+  // Stable sort: sections alphabetical, keys keep git's order within a section.
+  entries.sort((a, b) => a.section < b.section ? -1 : a.section > b.section ? 1 : 0);
   for (const e of entries) {
     if (e.section !== section) {
       section = e.section;
-      rows.push({ head: section });
+      rows.push({ head: section, id: `header-${section}` });
     }
     rows.push(e);
   }
-  return { rows, count: entries.length };
+  return v.cfgRows = { cfg, scope: cfgScope, find: cfgFind, rows, count: entries.length };
 }
 
 function configRow(v, r, t, mono) {
@@ -270,6 +269,7 @@ function configRow(v, r, t, mono) {
       .font_semibold()
       .child(r.head.toUpperCase());
   return h_flex()
+    .id(`gg-cfg-${r.id}`)
     .w_full()
     .h(ROW)
     .flex_none()
@@ -325,7 +325,7 @@ export function configPanel(v, t, mono) {
             "gg-cfg",
             rows.length,
             ROW,
-            (i) => String(i),
+            (i) => rows[i].id,
             (range) => rows.slice(range.start, range.end).map((r) => configRow(v, r, t, mono)),
           ).size_full(),
         )
