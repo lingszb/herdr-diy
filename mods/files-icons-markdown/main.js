@@ -24,6 +24,39 @@ function watchPath(path, on) {
   return path.replace(/\\/g, "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "").toLowerCase();
 }
 const PER_FOLDER = 500, TOTAL = 5000;
+const WINDOWS_DIRECTORY = `
+import json, os, stat, sys
+
+def is_directory(entry):
+    if not entry.is_dir():
+        return False
+    # Windows scandir can classify even a dangling junction as a directory
+    # from its cached attributes. Resolve the target for directory junctions.
+    if entry.stat(follow_symlinks=False).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT:
+        return os.path.isdir(entry.path)
+    return True
+
+try:
+    limit = int(sys.argv[2])
+    folders, files = [], []
+    with os.scandir(sys.argv[1]) as directory:
+        for entry in directory:
+            if entry.name.casefold() == ".git":
+                continue
+            if is_directory(entry):
+                folders.append({"name": entry.name, "dir": True})
+                if len(folders) == limit:
+                    break
+            elif len(files) < limit:
+                files.append({"name": entry.name, "dir": False})
+except (FileNotFoundError, NotADirectoryError):
+    sys.exit(3)
+except OSError as error:
+    print(error, file=sys.stderr)
+    sys.exit(1)
+
+print(json.dumps(folders + files[:limit - len(folders)], separators=(",", ":")))
+`;
 
 function absolutePath(root, path, windows) {
   const full = `${root.replace(windows ? /[\\/]+$/ : /\/+$/, "")}/${path}`;
@@ -88,7 +121,19 @@ async function directory(path, on) {
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
-  if (!on && window()?.platform === "windows") return windowsDirectory();
+  if (!on && window()?.platform === "windows") {
+    let result;
+    try {
+      result = await exec("python", ["-I", "-S", "-X", "utf8", "-c", WINDOWS_DIRECTORY, path, String(PER_FOLDER + 1)], { on });
+    } catch (error) {
+      if (!String(error).includes("cannot start python: program not found")) throw error;
+      return windowsDirectory();
+    }
+    if (result.code === 9009) return windowsDirectory(); // Windows App Installer alias.
+    if (result.code === 3) return null;
+    if (result.code !== 0) throw new Error(result.stderr || "Cannot list this folder");
+    return JSON.parse(result.stdout);
+  }
   const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   let r;
   try { r = await exec("sh", ["-c", script, "files", path], { on }); }

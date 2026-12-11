@@ -4,7 +4,7 @@ import { spaces, panes, focused, exec, watchFolder, props } from "herdr";
 import { loadPrs, loadCurrentPr, resetPrs } from "./prs.js";
 import { initConfig, loadConfig, resetConfig } from "./config.js";
 import { initRefs, loadRefs, resetRefs } from "./refs.js";
-import { parseStatus, inProgress } from "./status.js";
+import { parseStatus, parseBranchStatus, inProgress } from "./status.js";
 import { READ, PAGE } from "./shared.js";
 import { FORMAT, parseLog, layout } from "./log.js";
 import { button, small, field, pill, emptyState } from "./ui.js";
@@ -227,13 +227,10 @@ export default class GitPanel extends View {
         }
         const root = top.stdout.trim(),
           git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
-        const [refs, head, sym, ab, st, info] = await Promise.all([
+        const [refs, st, info] = await Promise.all([
           git(["for-each-ref", "--format=%(objectname) %(refname)"]),
-          git(["rev-parse", "HEAD"]),
-          git(["symbolic-ref", "-q", "HEAD"]),
-          git(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]),
           // Like the probe below, a failed status only hides the pill, never the graph.
-          git(["status", "--porcelain=v2", "-z", "--no-renames"]).catch(() => ({ code: 1, stdout: "", stderr: "" })),
+          git(["status", "--porcelain=v2", "--branch", "--ahead-behind", "-z", "--no-renames"]).catch(() => ({ code: 1, stdout: "", stderr: "" })),
           // A failure here only hides the banner; it never stops the graph from loading.
           inProgress(git, root, on).catch(() => null),
         ]);
@@ -244,10 +241,22 @@ export default class GitPanel extends View {
         const progChanged = prog !== this.inprog || progId !== this.inprogId;
         if (work?.changed !== this.work?.changed || work?.conflicts !== this.work?.conflicts || progChanged)
           changed = true;
-        const counts = ab.code === 0 ? ab.stdout.trim().split(/\s+/).map(Number) : null;
-        const symbolic = sym.code === 0 ? sym.stdout.trim() : "";
-        const branch = symbolic.startsWith("refs/heads/") ? symbolic.slice(11) : null;
-        const headHash = head.code === 0 ? head.stdout.trim() : null;
+        let state = st.code === 0 ? parseBranchStatus(st.stdout) : null;
+        if (!state) {
+          const [head, sym, ab] = await Promise.all([
+            git(["rev-parse", "HEAD"]),
+            git(["symbolic-ref", "-q", "HEAD"]),
+            git(["rev-list", "--left-right", "--count", "@{upstream}...HEAD"]),
+          ]);
+          if (this.ctx() !== context || this.busy || this.refreshPending) return;
+          const symbolic = sym.code === 0 ? sym.stdout.trim() : "";
+          state = {
+            branch: symbolic.startsWith("refs/heads/") ? symbolic.slice(11) : null,
+            headHash: head.code === 0 ? head.stdout.trim() : null,
+            counts: ab.code === 0 ? ab.stdout.trim().split(/\s+/).map(Number) : null,
+          };
+        }
+        const { counts, branch, headHash } = state;
         // Local branch tips are already included by --branches. Detached HEAD may add history.
         const extraTip = branch ? null : headHash;
         const signature = JSON.stringify([refs.stdout, extraTip, Boolean(headHash), limit]);

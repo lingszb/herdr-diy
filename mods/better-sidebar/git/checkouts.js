@@ -20,7 +20,7 @@ export async function readCheckout(cwd, on) {
   // wake the Git-folder watch and create a refresh loop.
   const status = await exec(
     "git",
-    ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch"],
+    ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--untracked-files=no"],
     { cwd, on },
   );
   if (status.code !== 0) {
@@ -29,14 +29,12 @@ export async function readCheckout(cwd, on) {
   }
 
   // The repo's own .git folder names it; a worktree's top differs from it.
-  const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
-  const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+  const metadata = await exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], {
     cwd,
     on,
   });
-  if (top.code !== 0 || common.code !== 0) throw new Error("Cannot read repository metadata");
-
-  const repo = common.stdout.trim();
+  const [top, repo] = metadata.stdout.trim().split(/\r?\n/);
+  if (metadata.code !== 0 || !top || !repo) throw new Error("Cannot read repository metadata");
   const info = {
     name: repo.endsWith("/.git")
       ? basename(repo.slice(0, -5))
@@ -45,7 +43,7 @@ export async function readCheckout(cwd, on) {
     ahead: 0,
     behind: 0,
     repo: JSON.stringify([on, repo]),
-    linked: repo !== `${top.stdout.trim()}/.git`,
+    linked: repo !== `${top}/.git`,
   };
   for (const line of status.stdout.split("\n")) {
     if (line.startsWith("# branch.head ")) info.branch = line.slice(14);

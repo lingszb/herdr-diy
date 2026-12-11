@@ -463,8 +463,8 @@ test("Git metadata reads preserve remote context and parse ahead/behind", async 
   h.context.exec = async (cmd, args, options) => {
     h.calls.push({ cmd, args, options });
     if (args.includes("status")) return result("# branch.head feature\n# branch.ab +2 -1\n");
-    if (args.includes("--show-toplevel")) return result("/tree\n");
-    return result("/repo/.git\n");
+    if (args.includes("--show-toplevel")) return result("/tree\n/repo/.git\n");
+    throw new Error(`Unexpected Git command: ${args.join(" ")}`);
   };
   await h.mod.check('["remote","/tree"]', h.cx);
   const g = h.mod.git['["remote","/tree"]'];
@@ -472,6 +472,8 @@ test("Git metadata reads preserve remote context and parse ahead/behind", async 
   assert.equal(g.ahead, 2);
   assert.equal(g.behind, 1);
   assert.equal(g.linked, true);
+  assert.equal(h.calls.length, 2);
+  assert.ok(h.calls[0].args.includes("--untracked-files=no"));
   assert.ok(h.calls.every((call) => call.options.on === "remote" && call.options.cwd === "/tree"));
 });
 

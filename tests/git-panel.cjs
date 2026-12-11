@@ -44,6 +44,8 @@ test('branch tracking and graph lanes retain diverging branch information', () =
 
 test('Graph switches existing branches without reloading history, even during a refresh', async () => {
   let head = 'aaa', branch = 'main', logReads = 0, release;
+  const { parseBranchStatus } = load('status.js', 'parseBranchStatus');
+  const branchStatus = () => `# branch.oid ${head}\0# branch.head ${branch ?? '(detached)'}\0# branch.ab +2 -1\0`;
   const pending = [];
   const result = (stdout = '', code = 0) => ({ code, stdout, stderr: '' });
   const exec = async (_cmd, [command, ...args]) => {
@@ -51,9 +53,10 @@ test('Graph switches existing branches without reloading history, even during a 
     if (command === 'rev-parse') return result(head);
     if (command === 'symbolic-ref') return branch ? result('refs/heads/' + branch) : result('', 1);
     if (command === 'status' && release === undefined && logReads === 1) {
-      return new Promise(resolve => { release = () => resolve(result()); });
+      const status = branchStatus();
+      return new Promise(resolve => { release = () => resolve(result(status)); });
     }
-    if (command === 'status') return result();
+    if (command === 'status') return result(branchStatus());
     if (command === 'switch') {
       branch = args[0];
       head = 'bbb';
@@ -68,7 +71,7 @@ test('Graph switches existing branches without reloading history, even during a 
   };
   const { GitPanel } = load('main.js', 'GitPanel', {
     View: class {}, READ: [], exec, ...logHelpers,
-    parseStatus: () => ({ changed: 0, conflicts: 0 }), inProgress: async () => null, loadCurrentPr() {},
+    parseStatus: () => ({ changed: 0, conflicts: 0 }), parseBranchStatus, inProgress: async () => null, loadCurrentPr() {},
   });
   const { switchBranch } = load('ops.js', 'switchBranch', { exec, READ: [] });
   const v = Object.assign(new GitPanel(), {

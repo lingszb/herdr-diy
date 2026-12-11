@@ -34,6 +34,22 @@ export function parseStatus(text) {
   return { changed, conflicts };
 }
 
+// Status already visits HEAD and the upstream. Its NUL-delimited headers can
+// supply both the graph selection and the sync pill from the same read.
+export function parseBranchStatus(text) {
+  let branch, oid, counts = null;
+  for (const line of text.split("\0")) {
+    if (line.startsWith("# branch.head ")) branch = line.slice(14);
+    else if (line.startsWith("# branch.oid ")) oid = line.slice(13);
+    else if (line.startsWith("# branch.ab ")) {
+      const match = /^\+(\d+) -(\d+)$/.exec(line.slice(12));
+      if (match) counts = [Number(match[2]), Number(match[1])];
+    }
+  }
+  if (!branch || branch === "(detached)" || !oid) return null;
+  return { branch, headHash: oid === "(initial)" ? null : oid, counts };
+}
+
 /**
  * The operation in progress, or null: its label, and an id (the text of the marker file that names it,
  * e.g. the commit being merged), so two operations of the same kind can be told apart.

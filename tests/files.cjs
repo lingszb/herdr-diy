@@ -30,8 +30,8 @@ const icons = fs.readFileSync(path.join(mod, 'icons.js'), 'utf8').replace('expor
 vm.runInContext(icons, context);
 const scan = fs.readFileSync(path.join(mod, 'repo-status.js'), 'utf8').replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
 vm.runInContext(scan, context);
-vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, key, directory, watchPath, absolutePath, markdownTarget };', context);
-const { Files, icon, prose, key, directory, watchPath, absolutePath, markdownTarget } = context.api;
+vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, key, directory, watchPath, absolutePath, markdownTarget, WINDOWS_DIRECTORY };', context);
+const { Files, icon, prose, key, directory, watchPath, absolutePath, markdownTarget, WINDOWS_DIRECTORY } = context.api;
 const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
 async function flush() { await Promise.all(tasks.splice(0)); }
 function view() {
@@ -78,19 +78,54 @@ function view() {
   }
   const entries = await directory(cwd, null);
   assert(entries.some(e => e.name === '中文说明.md' && !e.dir), 'Unicode, spaces and apostrophes must survive Windows listing');
+  if (process.platform === 'win32') assert.deepEqual(await directory(path.toNamespacedPath(cwd), null), entries);
+  const capped = fs.mkdtempSync(path.join(cwd, 'cap-'));
+  try {
+    for (let i = 0; i < 510; i++) fs.writeFileSync(path.join(capped, `a${i}.txt`), '');
+    fs.mkdirSync(path.join(capped, 'z-folder'));
+    const rows = await directory(capped, null);
+    assert.equal(rows.length, 501);
+    assert.equal(rows[0].name, 'z-folder', 'folders must take priority before the enumeration cap');
+    assert.equal(rows[0].dir, true);
+  } finally {
+    fs.rmSync(capped, { recursive: true, force: true });
+  }
+  const directoryHelper = WINDOWS_DIRECTORY.slice(0, WINDOWS_DIRECTORY.indexOf('\ntry:'));
+  execFileSync('python', ['-I', '-S', '-X', 'utf8', '-c', directoryHelper + `
+from types import SimpleNamespace
+def junction(path):
+    return SimpleNamespace(path=path, is_dir=lambda: True,
+        stat=lambda **kw: SimpleNamespace(st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT))
+assert is_directory(junction(sys.argv[1]))
+assert not is_directory(junction(os.path.join(sys.argv[1], "no-such-directory")))
+`, cwd]);
   const runShell = context.exec;
   const shellCalls = [];
   context.exec = async (command, args) => {
     shellCalls.push(command);
-    if (command === 'pwsh') throw new Error('cannot start pwsh: program not found');
+    if (command === 'python' || command === 'pwsh') throw new Error(`cannot start ${command}: program not found`);
     return runShell(command, args);
   };
   try {
     assert.deepEqual(await directory(cwd, null), entries);
-    assert.deepEqual(shellCalls, ['pwsh', 'powershell']);
+    assert.deepEqual(shellCalls, ['python', 'pwsh', 'powershell']);
   } finally {
     context.exec = runShell;
   }
+  context.exec = async command => {
+    assert.equal(command, 'python', 'a filesystem failure must not retry with a different shell');
+    return { code: 1, stdout: '', stderr: 'Permission denied' };
+  };
+  try { await assert.rejects(directory(cwd, null), /Permission denied/); }
+  finally { context.exec = runShell; }
+  const unc = '\\\\server\\Share\\中文 file';
+  context.exec = async (command, args) => {
+    assert.equal(command, 'python');
+    assert.equal(args.at(-2), unc);
+    return { code: 0, stdout: '[]' };
+  };
+  try { assert.equal((await directory(unc, null)).length, 0); }
+  finally { context.exec = runShell; }
   assert.equal(await directory(path.join(cwd, 'no-such-directory'), null), null);
   const removed = view();
   removed.folders = new Set(['shaders', 'shaders/nested', 'docs']);
