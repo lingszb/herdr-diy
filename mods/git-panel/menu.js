@@ -116,6 +116,9 @@ export function menuPanel(v, t) {
   return div()
     .absolute()
     .inset_0()
+    // The list scrolls natively first; consume unhandled wheel events before
+    // they reach the commit list behind the popup, even at either scroll limit.
+    .on_scroll_wheel((_e, cx) => cx.stop_propagation())
     .child(
       div()
         .id("gg-backdrop")

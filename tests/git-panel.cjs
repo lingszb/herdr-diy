@@ -198,6 +198,24 @@ test('The open branch menu owns the click over the commit list', () => {
   assert.equal(typeof commitClick, 'function');
 });
 
+test('The branch overlay consumes wheel events after its native list can scroll', () => {
+  let wheel;
+  const element = new Proxy({}, {
+    get: (_target, key) => key === 'on_scroll_wheel'
+      ? handler => { wheel = handler; return element; }
+      : () => element,
+  });
+  const { menuPanel } = load('menu.js', 'menuPanel', {
+    div: () => element, v_flex: () => element, Input: { new: () => element },
+    Scrollbar: { vertical: () => element }, v_virtual_list: () => element, ROW: 28,
+    validRefName: () => false,
+  });
+  menuPanel({ branches: [], filter: '' }, {});
+  let stopped = 0;
+  wheel({}, { stop_propagation() { stopped++; } });
+  assert.equal(stopped, 1);
+});
+
 test('merge refuses a new remote head after confirmation instead of merging unseen code', async () => {
   const commands = [], pending = [];
   const exec = async (cmd, args) => {
