@@ -409,6 +409,7 @@ export function prChip(v, t) {
 function prRow(v, p, t) {
   const decision = reviewText(p.reviewDecision);
   return h_flex()
+    .id(`gg-pr-${p.number}`)
     .w_full()
     .h(ROW)
     .flex_none()

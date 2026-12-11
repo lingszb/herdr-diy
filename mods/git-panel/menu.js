@@ -82,6 +82,7 @@ export function checkout(v, key, cx) {
 export function branchRow(v, b, t) {
   const current = b.kind === "local" && b.name === v.branch;
   return h_flex()
+    .id(`gg-menu-branch-${b.key}`)
     .w_full()
     .h(ROW)
     .flex_none()

@@ -79,6 +79,7 @@ export function toggleHistory(v, cx) {
 function historyRow(v, c, t, mono) {
   const picked = v.sel === c.hash;
   return h_flex()
+    .id(`gg-history-${c.hash}`)
     .w_full()
     .h(ROW)
     .flex_none()

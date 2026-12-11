@@ -143,6 +143,7 @@ export function commitRow(v, row, t) {
   // No handlers in a virtual list's renderer: clicks come from on_item_click on the list.
   const merge = c.parents.length > 1;
   return h_flex()
+    .id(`gg-commit-${c.hash}`)
     .w_full()
     .h(ROW)
     .flex_none()

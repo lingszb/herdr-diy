@@ -369,6 +369,7 @@ const rowBase = () => h_flex().w_full().h(ROW).flex_none().px(14).gap(10).items_
 function branchRow(v, b, t, mono) {
   const picked = v.refsBranch === b.name;
   return rowBase()
+    .id(`gg-ref-branch-${b.name}`)
     .cursor_pointer()
     .border_l(2)
     .border_color(picked ? t.accent : alpha(t.accent, "00"))
@@ -418,6 +419,7 @@ function branchRow(v, b, t, mono) {
 
 function tagRow(v, g, t, mono) {
   return rowBase()
+    .id(`gg-ref-tag-${g.name}`)
     .cursor_pointer()
     .hover((s) => s.bg(t.hover))
     .child(
@@ -443,6 +445,7 @@ function tagRow(v, g, t, mono) {
 function stashRow(v, s, t, mono) {
   const picked = v.sel === s.hash && v.refsStash === s.ref;
   return rowBase()
+    .id(`gg-ref-stash-${s.ref}-${s.hash}`)
     .cursor_pointer()
     .border_l(2)
     .border_color(picked ? t.accent : alpha(t.accent, "00"))
@@ -456,6 +459,7 @@ function stashRow(v, s, t, mono) {
 
 function reflogRow(v, r, t, mono) {
   return rowBase()
+    .id(`gg-reflog-${r.ref}-${r.hash}`)
     .cursor_pointer()
     .hover((s) => s.bg(t.hover))
     .child(cell(90, t, r.ref, t.dim, mono))
