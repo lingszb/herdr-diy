@@ -78,6 +78,19 @@ function view() {
   }
   const entries = await directory(cwd, null);
   assert(entries.some(e => e.name === '中文说明.md' && !e.dir), 'Unicode, spaces and apostrophes must survive Windows listing');
+  const runShell = context.exec;
+  const shellCalls = [];
+  context.exec = async (command, args) => {
+    shellCalls.push(command);
+    if (command === 'pwsh') throw new Error('cannot start pwsh: program not found');
+    return runShell(command, args);
+  };
+  try {
+    assert.deepEqual(await directory(cwd, null), entries);
+    assert.deepEqual(shellCalls, ['pwsh', 'powershell']);
+  } finally {
+    context.exec = runShell;
+  }
   assert.equal(await directory(path.join(cwd, 'no-such-directory'), null), null);
   const removed = view();
   removed.folders = new Set(['shaders', 'shaders/nested', 'docs']);

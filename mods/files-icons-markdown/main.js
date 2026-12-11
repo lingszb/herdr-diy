@@ -75,7 +75,14 @@ async function directory(path, on) {
     // Links keep directory attributes even when dangling; check their target.
     // Other reparse points (OneDrive's folders) have no LinkType and are folders.
     // PowerShell reads curly single quotes as quotes too, so they're doubled like '.
-    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) try { @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } catch [System.Management.Automation.ItemNotFoundException] { exit 3 } } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"], { on });
+    const args = ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) try { @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $_.LinkType -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), @($_.Target)[0])))))) } }) | ConvertTo-Json -Compress } catch [System.Management.Automation.ItemNotFoundException] { exit 3 } } '" + path.replace(/['‘’‚‛]/g, "$&$&") + "'"];
+    let r;
+    try {
+      r = await exec(on ? "powershell" : "pwsh", args, { on });
+    } catch (error) {
+      if (on || !String(error).includes("cannot start pwsh: program not found")) throw error;
+      r = await exec("powershell", args, { on });
+    }
     if (r.code === 3) return null;
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
     const result = JSON.parse(r.stdout || "[]");
