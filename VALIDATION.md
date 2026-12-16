@@ -1,6 +1,6 @@
 # 本机验证记录
 
-日期：2026-11-14。Windows，Herdr App 0.1.15，PowerShell 7.6.10。
+日期：2026-11-14。Windows，Herdr App 0.1.15，PowerShell 7.6.10。（当时的验证版本；0.1.21 的同步与复核见 docs/herdr-021-sync.md）
 
 ## 静态与逻辑检查
 

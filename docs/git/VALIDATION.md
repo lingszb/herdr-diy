@@ -1,6 +1,6 @@
 # 增强 Git 验收记录
 
-日期：2026-11-14。Windows、PowerShell 7、Herdr App 0.1.15。
+日期：2026-11-14。Windows、PowerShell 7、Herdr App 0.1.15。（当时的验收版本；0.1.21 的同步与复核见 docs/herdr-021-sync.md）
 
 工作树：`D:\code\herdr diy\.worktrees\enhanced-git`，分支 `feat/enhanced-git`。
 

@@ -4,6 +4,7 @@
 - [侧栏安装与验证](docs/sidebar-validation.md)
 - [右侧 Git 增强准备](docs/right-git-plan.md)
 - [Better Sidebar 上游来源](vendor/better-sidebar/UPSTREAM.md)
+- [Herdr 0.1.21 同步记录](docs/herdr-021-sync.md)
 
 首次部署 Files 后，安装左侧：`pwsh -NoProfile -File .\scripts\install-sidebar.ps1`。脚本会在当前 Herdr-DIY 上更新对应侧栏引用并备份旧布局，不再额外创建另一个自定义布局；同名 mod 存在时拒绝覆盖。
 
@@ -22,7 +23,7 @@
 
 ## 安装
 
-需要运行中的 Herdr App；本机验证版本为 0.1.15，安装脚本使用 PowerShell 7。
+需要运行中的 Herdr App；本机已按 0.1.21 同步，安装脚本使用 PowerShell 7。
 
 ```powershell
 pwsh -NoProfile -File .\scripts\install.ps1

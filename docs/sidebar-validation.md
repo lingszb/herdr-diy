@@ -1,6 +1,6 @@
 # Better Sidebar 安装与验证
 
-2026-11-14，Windows，Herdr App 0.1.15，Better Sidebar 3.3.0。
+2026-11-14，Windows，Herdr App 0.1.15，Better Sidebar 3.3.0。（当时的验证版本；0.1.21 的同步与复核见 docs/herdr-021-sync.md）
 
 ## 安装结果
 
