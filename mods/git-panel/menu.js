@@ -2,7 +2,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, Input, Scrollbar, v_virtual_list } from "gpui-base";
 import { exec } from "herdr";
-import { validRefName } from "./refs.js";
+import { validRefName, BRANCH_FORMAT, parseBranches, checkoutRemote } from "./refs.js";
 import { READ, ROW, alpha } from "./shared.js";
 import { op, switchBranch } from "./ops.js";
 import { pill } from "./ui.js";
@@ -18,6 +18,7 @@ export function openMenu(v, cx) {
     return;
   }
   v.menu = true;
+  v.branches = [];
   v.filter = "";
   v.input.set_value("");
   loadBranches(v, cx);
@@ -33,25 +34,16 @@ export function loadBranches(v, cx) {
     try {
       const r = await exec(
         "git",
-        [...READ, "for-each-ref", "--sort=-committerdate", "--format=%(refname)", "refs/heads", "refs/remotes"],
+        [...READ, "for-each-ref", "--sort=-committerdate", `--format=${BRANCH_FORMAT}`, "refs/heads", "refs/remotes"],
         { cwd: root, on },
       );
       if (v.context !== context) return;
-      const local = [],
-        remote = [];
-      for (const ref of r.stdout.split("\n").filter(Boolean)) {
-        // A name starting with "-" would be parsed by `git switch` as an option.
-        if (ref.startsWith("refs/heads/") && ref[11] !== "-") local.push(ref.slice(11));
-        else if (ref.startsWith("refs/remotes/") && ref[13] !== "-" && !ref.endsWith("/HEAD"))
-          remote.push(ref.slice(13));
-      }
-      const have = new Set(local);
-      v.branches = [
-        ...local.map((n) => ({ key: `l:${n}`, name: n, kind: "local" })),
-        ...remote
-          .filter((n) => !have.has(n.slice(n.indexOf("/") + 1)))
-          .map((n) => ({ key: `r:${n}`, name: n, kind: "remote" })),
-      ];
+      if (r.code !== 0) throw new Error(r.stderr);
+      const branches = parseBranches(r.stdout);
+      v.branches = branches
+        .filter(b => !b.name.startsWith("-"))
+        .sort((a, b) => Number(a.remote) - Number(b.remote))
+        .map(b => ({ ...b, key: (b.remote ? "r:" : "l:") + b.name, kind: b.remote ? "remote" : "local" }));
     } catch {
       v.branches = [];
     }
@@ -63,7 +55,7 @@ export function menuItems(v) {
   const f = v.filter.toLowerCase();
   const items = v.branches.filter((b) => !f || b.name.toLowerCase().includes(f));
   const valid = validRefName(v.filter);
-  const exists = v.branches.some((b) => b.kind === "local" && b.name === v.filter);
+  const exists = v.branches.some((b) => b.name === v.filter);
   return v.filter && valid && !exists ? [{ key: `n:${v.filter}`, name: v.filter, kind: "new" }, ...items] : items;
 }
 
@@ -75,8 +67,10 @@ export function checkout(v, key, cx) {
   closeMenu(v, cx);
   if (name.startsWith("-")) return;
   if (kind === "n") op(v, `Create ${name}`, ["switch", "-c", name], cx);
-  else if (kind === "r") op(v, `Switch to ${name}`, ["switch", "--track", name], cx);
-  else switchBranch(v, name, cx);
+  else if (kind === "r") {
+    const remote = v.branches.find(b => b.key === key && b.remote);
+    if (remote) checkoutRemote(v, remote, cx);
+  } else switchBranch(v, name, cx);
 }
 
 export function branchRow(v, b, t) {

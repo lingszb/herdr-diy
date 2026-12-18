@@ -113,7 +113,8 @@
                 "pane": {
                   "header": {
                     "content": {
-                      "mod": "sheet-pane"
+                      "mod": "better-sidebar",
+                      "props": { "view": "pane" }
                     },
                     "reveal": "always",
                     "height": 32,
@@ -175,6 +176,22 @@
                           "id": "git-changes"
                         }
                       ]
+                    },
+                    {
+                      "id": "needs",
+                      "type": "block",
+                      "content": {
+                        "mod": "better-sidebar",
+                        "props": { "view": "needs" }
+                      }
+                    },
+                    {
+                      "id": "messages",
+                      "type": "block",
+                      "content": {
+                        "mod": "better-sidebar",
+                        "props": { "view": "messages" }
+                      }
                     }
                   ],
                   "active": "files"

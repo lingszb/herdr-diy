@@ -1,4 +1,4 @@
-// The Refs tab of the Git Panel mod: local branches (upstream, ahead/behind, merged), tags, stashes
+// The Refs tab of the Git Panel mod: local and remote-tracking branches, tags, stashes
 // and the reflog. The lists are read-only; the only writes here are the branch and stash actions of
 // ADR-007 (rename and delete a branch, stash push, apply, pop and drop) and the branch Switch of the
 // branch menu, all run through the view's op(). A tag, a reflog entry or a branch can be shown in the
@@ -9,7 +9,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Scrollbar, v_virtual_list } from "gpui-base";
 import { exec } from "herdr";
 import { READ, ROW, alpha, guarded } from "./shared.js";
-import { switchBranch } from "./ops.js";
+import { switchBranch, fetchAll } from "./ops.js";
 import { inProgress, parseStatus } from "./status.js";
 
 export const SECTIONS = [
@@ -32,8 +32,8 @@ const EMPTY = {
   reflog: "No reflog entries",
 };
 // for-each-ref understands `%1f` (not `%x1f`, which is for `log`-style formats) as a unit separator.
-const BRANCH_FORMAT =
-  "%(HEAD)%1f%(refname:lstrip=2)%1f%(upstream:short)%1f%(upstream:track)%1f%(committerdate:relative)%1f%(objectname)%1f%(contents:subject)";
+export const BRANCH_FORMAT =
+  "%(HEAD)%1f%(refname)%1f%(upstream)%1f%(upstream:track)%1f%(committerdate:relative)%1f%(objectname)%1f%(symref)%1f%(contents:subject)";
 // %(*objectname) is the commit an annotated tag points at (empty for a lightweight tag, whose %(objectname) is the commit).
 const TAG_FORMAT =
   "%(refname:short)%1f%(objecttype)%1f%(creatordate:relative)%1f%(contents:subject)%1f%(objectname)%1f%(*objectname)";
@@ -56,20 +56,30 @@ export const NAME_HELP =
   "Type a valid name first: letters, digits, . _ / - (not starting with - or ., not ending with . / or .lock)";
 
 /**
- * Parses `for-each-ref refs/heads` output in BRANCH_FORMAT. `merged` holds the names that are
+ * Parses local and remote `for-each-ref` output in BRANCH_FORMAT. `merged` holds the names that are
  * reachable from HEAD. `upstream:track` is `[ahead 2, behind 1]`, `[gone]`, or empty.
  * @param {string} text
  * @param {Set<string>} merged
  */
-export function parseBranches(text, merged) {
-  return lines(text).map((line) => {
-    const [head, name, upstream, track, when, hash, subject] = line.split("\x1f");
+export function parseBranches(text, merged = new Set()) {
+  const branches = [];
+  const tracking = new Map();
+  for (const line of lines(text)) {
+    const [head, ref, upstream, track, when, hash, symref, subject] = line.split("\x1f");
+    const remote = ref?.startsWith("refs/remotes/");
+    if (!ref || (!remote && !ref.startsWith("refs/heads/"))) continue;
+    const name = ref.slice(remote ? "refs/remotes/".length : "refs/heads/".length);
+    if (remote && (symref || !name.includes("/") || name.endsWith("/HEAD"))) continue;
+    if (!remote && upstream) {
+      if (!tracking.has(upstream)) tracking.set(upstream, []);
+      tracking.get(upstream).push(name);
+    }
     const ahead = /ahead (\d+)/.exec(track ?? ""),
       behind = /behind (\d+)/.exec(track ?? "");
-    return {
-      name,
-      current: head === "*",
-      upstream: upstream ?? "",
+    branches.push({
+      name, ref, remote,
+      current: !remote && head === "*",
+      upstream: upstream?.replace(/^refs\/(remotes|heads)\//, "") ?? "",
       gone: track === "[gone]",
       ahead: ahead ? Number(ahead[1]) : 0,
       behind: behind ? Number(behind[1]) : 0,
@@ -77,8 +87,36 @@ export function parseBranches(text, merged) {
       hash: hash ?? "",
       short: (hash ?? "").slice(0, 7),
       subject: subject ?? "",
-      merged: merged.has(name),
-    };
+      merged: !remote && merged.has(name),
+    });
+  }
+  for (const b of branches) {
+    if (b.remote) b.locals = tracking.get(b.ref) ?? [];
+  }
+  return branches;
+}
+
+// A remote row can only switch to its actual tracking branch or create a new one.
+// Never repoint an unrelated local branch, even if the short names match.
+export function checkoutRemote(v, b, cx) {
+  const block = v.writeBlock();
+  if (block) return v.refuse(block, cx);
+  if (b.locals.length > 1) return v.refuse("Multiple tracking branches. Choose one under Local.", cx);
+  const local = b.locals[0] ?? b.name.slice(b.name.indexOf("/") + 1);
+  if (!local || local.startsWith("-")) return v.refuse("Invalid local branch name", cx);
+  const existing = b.locals.length === 1;
+  const args = existing ? ["switch", "--no-guess", local] : ["switch", "-c", local, "--track", b.ref];
+  v.op(existing ? "Switch to " + local : "Track " + b.name, args, cx, "git", {
+    check: async run => {
+      const current = await run(["rev-parse", "--verify", "--quiet", b.ref]);
+      if (current.code !== 0 || current.stdout.trim() !== b.hash) return "Remote branch changed. Reload and try again.";
+      const ref = "refs/heads/" + local;
+      const result = await run(["for-each-ref", "--format=%(refname)%1f%(upstream)", ref]);
+      if (result.code !== 0) return "Could not verify local branches.";
+      const row = lines(result.stdout).find(line => line.startsWith(ref + "\x1f"));
+      if (existing) return row === ref + "\x1f" + b.ref ? null : "Tracking changed. Reload and try again.";
+      return row ? local + " already exists. Choose it under Local or rename it first." : null;
+    },
   });
 }
 
@@ -115,8 +153,11 @@ export function parseReflog(text) {
 
 // The two-click key of a branch delete names the branch and its commit: two branches can point at one
 // commit, and arming one must never let a single click delete the other.
-// An unmerged branch (`-D`) has its own key, so a merged-branch arm can never carry over to it.
-const delKey = (b) => `del:${b.hash}:${b.name}${b.merged ? "" : ":force"}`;
+// `git branch -d` refuses a branch that is not merged into its upstream (or HEAD when it has none), so a
+// branch that is unmerged, or merged into HEAD but ahead of its upstream, needs `-D` (ADR-010).
+const needsForce = (b) => !b.merged || b.ahead > 0;
+// A `-D` delete has its own key, so a `-d` arm can never carry over to it.
+const delKey = (b) => `del:${b.hash}:${b.name}${needsForce(b) ? ":force" : ""}`;
 
 // Opens (or closes) a branch's bar. A pending delete and a typed new name belong to the branch that was open.
 function toggleBranch(v, name, cx) {
@@ -129,6 +170,8 @@ function toggleBranch(v, name, cx) {
 }
 
 export function resetRefs(v) {
+  v.remoteBranches = false;
+  v.branchSearch?.set_value("");
   v.refs = { branches: [], tags: [], stashes: [], reflog: [] };
   v.refsReads = Object.create(null);
   /** @type {string | null} the branch open under Branches (its rename and delete bar) */
@@ -140,6 +183,12 @@ export function resetRefs(v) {
 export function initRefs(v) {
   v.refsSection = "branches";
   v.stashMsg = InputState.new({ placeholder: "Stash message (optional)" });
+  v.branchSearch = InputState.new({ placeholder: "Search branches" });
+  v.branchSearch.on("change", (_e, cx) => {
+    v.refsBranch = null;
+    if (v.armed?.startsWith("del:")) v.armed = null;
+    cx.notify();
+  });
   v.branchName = InputState.new({ placeholder: "New branch name" });
   resetRefs(v);
 }
@@ -200,7 +249,7 @@ export function loadRefs(v, cx, force = false) {
       state.sig = sig;
       state.error = null;
       changed = true;
-      if (section === "branches" && v.refsBranch && !results.some(b => b.name === v.refsBranch)) v.refsBranch = null;
+      if (section === "branches" && v.refsBranch && !results.some(b => b.remote === v.remoteBranches && b.name === v.refsBranch)) v.refsBranch = null;
       if (section === "stashes" && v.sel && v.tab === "refs" && v.refsSection === section) {
         const moved = results.find(s => s.ref === v.refsStash && s.hash === v.sel) ?? results.find(s => s.hash === v.sel);
         if (moved) v.refsStash = moved.ref;
@@ -229,7 +278,7 @@ export function loadRefs(v, cx, force = false) {
 async function readRefsSection(section, git) {
   if (section === "branches") {
     const [branches, merged] = await Promise.all([
-      git(["for-each-ref", "--sort=-committerdate", `--format=${BRANCH_FORMAT}`, "refs/heads"]),
+      git(["for-each-ref", "--sort=-committerdate", `--format=${BRANCH_FORMAT}`, "refs/heads", "refs/remotes"]),
       git(["for-each-ref", "--merged", "HEAD", "--format=%(refname:lstrip=2)", "refs/heads"]),
     ]);
     if (branches.code !== 0) throw new Error(branches.stderr.trim() || `git exited with ${branches.code}`);
@@ -322,20 +371,27 @@ function renameBranch(v, b, cx) {
   });
 }
 
-// `git branch -d -- <name>` for a branch merged into HEAD, `-D` for one that is not (its commits then
-// stay only in the reflog). Never the current one, two clicks, and only while it still points where
-// the list said. The success note keeps the hash and the command that recreates the branch.
+// `git branch -d -- <name>` for a branch merged into HEAD and not ahead of its upstream, `-D` for one
+// that is unmerged (its commits then stay only in the reflog) or merged into HEAD but ahead of its
+// upstream (where `-d` always refuses). Never the current one, two clicks, and only while it still
+// points where the list said; a merged one deleted with `-D` must also still be in HEAD. The success
+// note keeps the hash and the command that recreates the branch.
 function deleteBranch(v, b, cx) {
   const block = v.writeBlock();
   if (block) return v.refuse(block, cx);
   if (b.current || !HASH.test(b.hash)) return;
   if (!v.confirm(delKey(b), cx)) return;
-  v.op(`Delete ${b.name}`, ["branch", b.merged ? "-d" : "-D", "--", b.name], cx, "git", {
+  const force = needsForce(b);
+  v.op(`Delete ${b.name}`, ["branch", force ? "-D" : "-d", "--", b.name], cx, "git", {
     check: async (run) => {
       const r = await run(["rev-parse", "--verify", "--quiet", `refs/heads/${b.name}`]);
-      return r.code === 0 && r.stdout.trim() === b.hash
-        ? null
-        : `${b.name} has moved since the list was read: reload and pick it again`;
+      if (!(r.code === 0 && r.stdout.trim() === b.hash))
+        return `${b.name} has moved since the list was read: reload and pick it again`;
+      if (b.merged && force) {
+        const m = await run(["merge-base", "--is-ancestor", b.hash, "HEAD"]);
+        if (m.code !== 0) return `${b.name} is no longer merged into HEAD: reload and pick it again`;
+      }
+      return null;
     },
     ok: `Deleted ${b.merged ? "" : "unmerged "}branch ${b.name} (was ${b.hash}). To restore it: git branch ${b.name} ${b.hash}`,
     keep: true,
@@ -437,7 +493,7 @@ function branchRow(v, b, t, mono) {
             .truncate()
             .text_size(12)
             .text_color(b.upstream ? t.muted : t.dim)
-            .child(b.upstream || "no upstream"),
+            .child(b.remote ? (b.locals.join(", ") || "not tracked") : (b.upstream || "no upstream")),
         )
         .when(b.gone, (e) => e.child(v.pill("gone", t.ansi1).h(18).px(5).text_size(11)))
         .when(b.ahead > 0, (e) => e.child(v.pill(`↑${b.ahead}`, t.ansi2).h(18).px(5).text_size(11)))
@@ -621,23 +677,64 @@ function branchBar(v, t, mono, b) {
     );
 }
 
+function branchFilters(v, t) {
+  const branches = v.refs.branches;
+  const count = branches.filter(b => b.remote).length;
+  const group = (remote, label) => v.small(remote ? "gg-group-remotes" : "gg-group-local", label, cx => {
+    v.remoteBranches = remote;
+    v.refsBranch = null;
+    v.armed = null;
+    cx.notify();
+  }, t, v.remoteBranches === remote ? t.accent : null);
+  return h_flex().h(40).flex_none().px(14).gap(8).items_center()
+    .child(group(false, "Local " + (branches.length - count)))
+    .child(group(true, "Remotes " + count))
+    .child(div().flex_1())
+    .child(v.field("gg-branch-search", v.branchSearch, t).w(180))
+    .child(v.small("gg-refs-fetch", "Fetch all", cx => fetchAll(v, cx), t, null,
+      { icon: "fetch", disabled: !v.root || Boolean(v.busy), tip: "Fetch all remotes and prune stale tracking refs" }));
+}
+
+function remoteBar(v, t, b) {
+  const target = b.locals[0];
+  const name = target ?? b.name.slice(b.name.indexOf("/") + 1);
+  const conflict = !target && v.refs.branches.some(row => !row.remote && row.name === name);
+  const ambiguous = b.locals.length > 1;
+  const label = conflict ? "Local name in use" : ambiguous ? "Choose under Local" : target ? "Switch" : "Create & track";
+  const tip = conflict ? name + " exists and does not track this branch" :
+    ambiguous ? b.locals.join(", ") : (target ? "Switch to " : "Create local branch ") + name;
+  return h_flex().h(44).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border)
+    .child(div().flex_1().truncate().text_color(t.accent).child(b.name))
+    .child(v.small("gg-copy-remote", "Copy", cx => cx.write_to_clipboard(b.name), t, null, { icon: "copy" }))
+    .child(v.small("gg-remote-graph", "Show in graph", cx => showInGraph(v, b.hash, cx), t, null, { icon: "graph" }))
+    .child(v.small("gg-track", label, cx => checkoutRemote(v, b, cx), t, t.accent,
+      { icon: "checkout", tip, disabled: Boolean(v.busy) || ambiguous || conflict }));
+}
+
 export function refsPanel(v, t, mono) {
   const section = v.refsSection,
-    items = v.refs[section], state = v.refsReads[section];
-  const empty =
-    state?.error ?? (!v.root ? "Not a git repository" : state?.loading && !items.length ? "Loading…" : EMPTY[section]);
+    state = v.refsReads[section];
+  const query = section === "branches" ? v.branchSearch.value().trim().toLowerCase() : "";
+  const items = section === "branches"
+    ? v.refs.branches.filter(b => b.remote === v.remoteBranches && b.name.toLowerCase().includes(query))
+    : v.refs[section];
+  const noRows = section === "branches" && v.remoteBranches ? "No remote branches. Try Fetch all." : EMPTY[section];
+  const empty = state?.error ?? (!v.root ? "Not a git repository" : state?.loading ? "Loading…" :
+    query ? "No matching branches" : noRows);
   const open = section === "stashes" && v.sel ? items.find((s) => s.ref === v.refsStash && s.hash === v.sel) : null;
   const openBranch = section === "branches" && v.refsBranch ? items.find((b) => b.name === v.refsBranch) : null;
   // Two stash entries can hold the same commit (`git stash store`), so a stash is keyed by its entry, `stash@{n}`.
   // A branch is keyed by its (unique) name.
   const key =
     section === "stashes" ? (i) => items[i].ref : section === "branches" ? (i) => items[i].name : (i) => String(i);
-  const list = v_virtual_list(`gg-refs-list-${section}`, items.length, ROW, key, (range) =>
+  const listId = section === "branches" && v.remoteBranches ? "gg-refs-list-remotes" : `gg-refs-list-${section}`;
+  const list = v_virtual_list(listId, items.length, ROW, key, (range) =>
     items.slice(range.start, range.end).map((x) => RENDER[section](v, x, t, mono)),
   ).size_full();
   return v_flex()
     .flex_1()
     .min_h(0)
+    .when(section === "branches", e => e.child(branchFilters(v, t)))
     .child(
       div()
         .flex_1()
@@ -670,7 +767,7 @@ export function refsPanel(v, t, mono) {
                   })
                 : list,
         )
-        .child(Scrollbar.vertical(`gg-refs-list-${section}`).viewport_from_layout().absolute().inset_0())
+        .child(Scrollbar.vertical(listId).viewport_from_layout().absolute().inset_0())
         .when(!items.length, (e) => e.child(v.emptyState(empty, state?.error ? t.ansi1 : t.dim, t))),
     )
     .child(
@@ -688,14 +785,14 @@ export function refsPanel(v, t, mono) {
             section === "stashes"
               ? " · click one to see its changes"
               : section === "branches"
-                ? " · click one to switch, rename or delete it"
+                ? v.remoteBranches ? " · cached remote refs · Fetch all to update" : " · click one to switch, rename or delete it"
                 : section === "reflog"
                   ? " · most recent 100 · click one to show it in the graph"
                   : " · click one to show it in the graph"
           }`,
         ),
     )
-    .when(Boolean(openBranch), (e) => e.child(branchBar(v, t, mono, openBranch)))
+    .when(Boolean(openBranch), (e) => e.child(openBranch.remote ? remoteBar(v, t, openBranch) : branchBar(v, t, mono, openBranch)))
     .when(Boolean(open), (e) => e.child(stashBar(v, t, mono, open)))
     .when(Boolean(open), (e) =>
       e.child(v.detailPanel(t, mono, { hash: open.hash, short: open.short, parents: [], refs: [] })),

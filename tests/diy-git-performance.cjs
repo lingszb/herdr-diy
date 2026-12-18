@@ -46,7 +46,7 @@ function suite(version) {
     }) });
   const log = load(version, 'mods/git-panel/log.js', 'FORMAT, parseLog, layout', { MAX_LANES: 10 });
   const { GitPanel } = load(version, 'mods/git-panel/main.js', 'GitPanel', {
-    View: class {}, exec, READ: readOnly, ...status, ...log, loadCurrentPr() {},
+    View: class {}, checking: () => false, window: () => null, exec, READ: readOnly, ...status, ...log, loadCurrentPr() {},
   });
   const measure = async action => {
     calls = 0;

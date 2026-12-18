@@ -39,7 +39,7 @@ function harness(before, tab, knownRoot) {
   const config = load(before, 'config.js', 'loadConfig, resetConfig', { exec });
   const log = load(before, 'log.js', 'FORMAT, parseLog, layout', { MAX_LANES: 10 });
   const { GitPanel } = load(before, 'main.js', 'GitPanel', {
-    View: class {}, exec, READ: readOnly, PAGE: 400, ...status, ...refs, ...config, ...log,
+    View: class {}, checking: () => false, window: () => null, exec, READ: readOnly, PAGE: 400, ...status, ...refs, ...config, ...log,
     loadCurrentPr() {}, loadPrs() {}, resetPrs() {}, clearSel() {},
   });
   const panel = Object.assign(new GitPanel(), {

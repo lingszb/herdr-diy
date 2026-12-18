@@ -11,7 +11,7 @@ const cwd = path.join(root, '.tmp/verification/中文 (Files) O’Neil');
 fs.mkdirSync(cwd, { recursive: true });
 fs.writeFileSync(path.join(cwd, '中文说明.md'), '# 中文');
 const context = vm.createContext({
-  View: class {},
+  View: class {}, checking: () => false,
   spaces: () => [{ active: true, id: 'test', folder: cwd }],
   panes: () => [], focused: () => ({}), window: () => ({ platform: 'windows' }),
   settings: () => ({ dark: true, font_family: 'Consolas' }), theme: () => ({}),
@@ -30,14 +30,17 @@ const icons = fs.readFileSync(path.join(mod, 'icons.js'), 'utf8').replace('expor
 vm.runInContext(icons, context);
 const scan = fs.readFileSync(path.join(mod, 'repo-status.js'), 'utf8').replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
 vm.runInContext(scan, context);
-vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, key, directory, watchPath, absolutePath, markdownTarget, WINDOWS_DIRECTORY };', context);
-const { Files, icon, prose, key, directory, watchPath, absolutePath, markdownTarget, WINDOWS_DIRECTORY } = context.api;
+vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, directory, watchPath, absolutePath, markdownTarget, WINDOWS_DIRECTORY };', context);
+const { Files, icon, prose, directory, watchPath, absolutePath, markdownTarget, WINDOWS_DIRECTORY } = context.api;
 const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
 async function flush() { await Promise.all(tasks.splice(0)); }
 function view() {
   const value = new Files();
   value.root = cwd;
-  value.context = { key: key(), cwd, on: null };
+  value.lastPaneByTab = new Map();
+  value.lastCwdByTab = new Map();
+  value.lastCwdBySpace = new Map();
+  value.context = { key: value.key(), cwd, on: null };
   return value;
 }
 (async () => {
@@ -52,6 +55,35 @@ function view() {
   for (const path of ['../../outside.md', '%2Fetc/passwd', 'file:///outside.md', '#heading', '%ZZ']) {
     assert.equal(markdownTarget('docs/intro.md', path), null, path);
   }
+  const folders = view();
+  const { focused, panes, spaces } = context;
+  context.panes = () => [
+    { pane: 'shell', tab: 'tab', terminal: 't1', cwd: 'D:/project/sub' },
+    { pane: 'mod', tab: 'tab' },
+  ];
+  context.focused = () => ({ pane: 'shell', tab: 'tab' });
+  const terminalKey = folders.key();
+  context.focused = () => ({ pane: 'mod', tab: 'tab' });
+  assert.equal(folders.key(), terminalKey);
+  context.spaces = () => [{ active: true, id: 'other', folder: 'D:/other' }];
+  context.focused = () => ({ pane: 'mod', tab: 'otherTab' });
+  assert.equal(folders.location().cwd, 'D:/other');
+  Object.assign(context, { focused, panes, spaces });
+  // Folder switches must allocate GPUI scroll handles outside render.
+  const switching = view();
+  switching.context.key = 'previous';
+  const callbacks = [];
+  const renderCx = { timer: { after(_ms, fn) { callbacks.push(fn); return {}; } } };
+  context.props = () => null;
+  context.div = () => ({ size_full() {} });
+  let refreshes = 0;
+  switching.refresh = () => { refreshes++; };
+  switching.render(renderCx);
+  switching.render(renderCx);
+  assert.equal(refreshes, 0);
+  assert.equal(callbacks.length, 1);
+  callbacks[0](cx);
+  assert.equal(refreshes, 1);
   const keyboard = view();
   const visible = [
     { path: 'docs', entry: { dir: true }, depth: 0, open: true },

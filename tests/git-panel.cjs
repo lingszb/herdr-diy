@@ -14,6 +14,20 @@ const logHelpers = load('log.js', 'FORMAT, parseLog, layout, commitRefs, matches
 const { parseLog, layout, commitRefs, matches } = logHelpers;
 const quoted = value => '"' + [...Buffer.from(value)].map(byte => byte >= 128 ? '\\' + byte.toString(8) : String.fromCharCode(byte)).join('') + '"';
 
+test('Config masks nested secrets and proxy credentials without hiding ordinary values', () => {
+  const { maskValue } = load('config.js', 'maskValue');
+  assert.doesNotMatch(maskValue('credential.token.helper', 'private-value'), /private-value/);
+  assert.doesNotMatch(maskValue('http.proxy', 'user:private-value@host:8080'), /private-value/);
+  assert.equal(maskValue('core.editor', 'vim'), 'vim');
+});
+
+test('Merged branches ahead of upstream still require force confirmation', () => {
+  const { needsForce } = load('refs.js', 'needsForce');
+  assert.equal(needsForce({ merged: true, ahead: 1 }), true);
+  assert.equal(needsForce({ merged: true, ahead: 0 }), false);
+  assert.equal(needsForce({ merged: false, ahead: 0 }), true);
+});
+
 test('Config reuses rows while scrolling and preserves identity when filtering duplicates', () => {
   const { displayRows } = load('config.js', 'displayRows');
   const cfg = [
@@ -39,7 +53,7 @@ test('Config polls only after a minute and refreshes immediately for a local con
   let now = 80000;
   const paths = [['C:\\repo\\README.md'], ['\\\\?\\C:\\repo\\.git\\config'], []];
   const { GitPanel } = load('main.js', 'GitPanel', {
-    View: class {}, Date: { now: () => now }, watchFolder: async () => paths.shift(),
+    View: class {}, checking: () => false, window: () => null, Date: { now: () => now }, watchFolder: async () => paths.shift(),
     loadConfig: (_v, _cx, followUp) => calls.push(followUp),
   });
   const panel = Object.assign(new GitPanel(), { tab: 'config', cfgReadAt: 30000 });
@@ -70,7 +84,8 @@ test('Refs loads only the active section and keeps pending reads isolated', asyn
   loadRefs(panel, cx);
   setRefsSection(panel, 'tags', cx);
   assert.equal(calls.length, 3);
-  assert.ok(calls.slice(0, 2).every(args => args.at(-1) === 'refs/heads'));
+  assert.deepEqual(calls[0].slice(-2), ['refs/heads', 'refs/remotes']);
+  assert.equal(calls[1].at(-1), 'refs/heads');
   assert.equal(calls[2].at(-1), 'refs/tags');
   replies[2](result('release\x1fabc\x1fcommit\x1fnow\x1fRelease'));
   await tasks[1];
@@ -105,7 +120,7 @@ test('CI states distinguish absent, running, failed and successful checks', () =
 });
 
 test('branch tracking and graph lanes retain diverging branch information', () => {
-  const [branch] = parseBranches('*\x1ffeat/test\x1forigin/feat/test\x1f[ahead 2, behind 1]\x1fnow\x1fabc\x1fsubject', new Set());
+  const [branch] = parseBranches('*\x1frefs/heads/feat/test\x1frefs/remotes/origin/feat/test\x1f[ahead 2, behind 1]\x1fnow\x1fabc\x1f\x1fsubject', new Set());
   assert.equal(branch.ahead, 2); assert.equal(branch.behind, 1); assert.equal(branch.current, true);
   const commits = parseLog('aaa\x1fbbb\x1fTest\x1fnow\x1fHEAD -> feat/test\x1fFeature\x1ebbb\x1f\x1fTest\x1fnow\x1fmain\x1fBase\x1e');
   assert.equal(layout(commits).rows.length, 2);
@@ -139,7 +154,7 @@ test('Graph switches existing branches without reloading history, even during a 
     return result('', 1);
   };
   const { GitPanel } = load('main.js', 'GitPanel', {
-    View: class {}, READ: [], exec, ...logHelpers,
+    View: class {}, checking: () => false, window: () => null, READ: [], exec, ...logHelpers,
     parseStatus: () => ({ changed: 0, conflicts: 0 }), parseBranchStatus, inProgress: async () => null, loadCurrentPr() {},
   });
   const { switchBranch } = load('ops.js', 'switchBranch', { exec, READ: [] });
@@ -254,4 +269,93 @@ test('merge refuses a new remote head after confirmation instead of merging unse
   mergePr(v, cx, () => {}); await Promise.all(pending);
   assert.equal(commands.length, 1); assert.equal(commands[0][1][1], 'view');
   assert.match(v.note.text, /new commit/); assert.equal(v.note.ok, false);
+});
+
+test('Fetch, track and switch use real remote refs and never repoint a same-name local', async t => {
+  const { spawnSync } = require('node:child_process');
+  const temp = path.resolve(folder, '../../.tmp/verification');
+  fs.mkdirSync(temp, { recursive: true });
+  const dir = fs.mkdtempSync(path.join(temp, 'branch-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = path.join(dir, 'repo'), origin = path.join(dir, 'origin');
+  for (const cwd of [repo, origin]) fs.mkdirSync(cwd);
+  const run = (args, cwd = repo) => {
+    const r = spawnSync('git', ['-c', 'safe.directory=' + cwd.replaceAll('\\', '/'),
+      '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
+      ...args], { cwd, encoding: 'utf8' });
+    return { ...r, code: r.status };
+  };
+  const git = (args, cwd) => {
+    const r = run(args, cwd);
+    assert.equal(r.code, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  for (const cwd of [repo, origin]) {
+    git(['init', '-q', '-b', 'main'], cwd);
+    git(['commit', '--allow-empty', '-qm', 'base'], cwd);
+  }
+  git(['branch', 'feat/中文'], origin);
+  git(['remote', 'add', 'origin', origin]);
+  git(['remote', 'add', 'upstream', origin]);
+  const { readRefsSection, checkoutRemote } = load('refs.js', 'readRefsSection, checkoutRemote');
+  const { op, fetchAll } = load('ops.js', 'op, fetchAll', { READ: [], exec: (_cmd, args) => run(args) });
+  const v = { root: repo, context: repo, refresh() {}, writeBlock: () => null,
+    refuse(text) { this.note = { ok: false, text }; }, op(...args) { op(this, ...args); } };
+  let pending;
+  const cx = { spawn(fn) { pending = fn(cx); }, timer: { after() {} }, notify() {} };
+  const read = () => readRefsSection('branches', args => run(args));
+  assert.equal((await read()).length, 1);
+  fetchAll(v, cx);
+  await pending;
+  assert.equal(v.note.ok, true, v.note.text);
+  git(['remote', 'set-head', 'origin', 'main']);
+  const rows = await read();
+  assert.equal(rows.filter(b => b.remote).length, 4);
+  assert.ok(!rows.some(b => b.name.endsWith('/HEAD')));
+  const feature = rows.find(b => b.name === 'origin/feat/中文');
+  checkoutRemote(v, feature, cx);
+  await pending;
+  assert.equal(v.note.ok, true, v.note.text);
+  assert.equal(git(['rev-parse', '--symbolic-full-name', '@{upstream}']), feature.ref);
+  git(['branch', '-m', 'review']);
+  git(['switch', 'main']);
+  const tracked = (await read()).find(b => b.ref === feature.ref);
+  assert.deepEqual(tracked.locals, ['review']);
+  checkoutRemote(v, tracked, cx);
+  await pending;
+  assert.equal(git(['branch', '--show-current']), 'review');
+  checkoutRemote(v, rows.find(b => b.name === 'upstream/main'), cx);
+  await pending;
+  assert.match(v.note.text, /already exists/);
+  assert.equal(git(['branch', '--show-current']), 'review');
+  git(['branch', '--unset-upstream']);
+  checkoutRemote(v, tracked, cx);
+  await pending;
+  assert.match(v.note.text, /Tracking changed/);
+  git(['branch', '-D', 'feat/中文'], origin);
+  fetchAll(v, cx);
+  await pending;
+  checkoutRemote(v, feature, cx);
+  await pending;
+  assert.match(v.note.text, /Remote branch changed/);
+  assert.ok(!(await read()).some(b => b.ref === feature.ref));
+});
+
+test('Graph includes same-name remotes and exact search does not offer an accidental local creation', async () => {
+  const { parseBranches, BRANCH_FORMAT, validRefName } = load('refs.js', 'parseBranches, BRANCH_FORMAT, validRefName');
+  const stdout = ['heads/main', 'remotes/origin/main', 'remotes/upstream/main']
+    .map(ref => [' ', 'refs/' + ref, '', '', 'now', 'abc', '', 'subject'].join('\x1f')).join('\n');
+  let task, chosen;
+  const { loadBranches, menuItems, checkout } = load('menu.js', 'loadBranches, menuItems, checkout', {
+    READ: [], parseBranches, BRANCH_FORMAT, validRefName,
+    exec: async () => ({ code: 0, stdout }), checkoutRemote: (_v, branch) => { chosen = branch.ref; },
+  });
+  const cx = { spawn(fn) { task = fn(cx); }, notify() {}, stop_propagation() {} };
+  const panel = { menu: true, filter: 'origin/main' };
+  loadBranches(panel, cx);
+  await task;
+  assert.equal(panel.branches.length, 3);
+  assert.deepEqual(menuItems(panel).map(b => b.key), ['r:origin/main']);
+  checkout(panel, 'r:origin/main', cx);
+  assert.equal(chosen, 'refs/remotes/origin/main');
 });

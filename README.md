@@ -1,14 +1,41 @@
 # Herdr DIY
-当前唯一自定义 layout 为 **Herdr-DIY**（标题 Herdr DIY）：左侧为 Better Sidebar 3.3.0，右侧 Files 为彩色图标 + Markdown，Changes 保持原版，等待下一步增强。
+当前唯一自定义布局为 **Herdr-DIY**。左侧使用 Better Sidebar 3.10.0，右侧集成彩色图标与 Markdown 预览、Better Changes 2.7.0 和 Git & PR。
 
+- [上游版本与第一阶段验证](docs/upstream.md)
 - [侧栏安装与验证](docs/sidebar-validation.md)
 - [右侧 Git 增强准备](docs/right-git-plan.md)
 - [Better Sidebar 上游来源](vendor/better-sidebar/UPSTREAM.md)
 - [Herdr 0.1.21 同步记录](docs/herdr-021-sync.md)
 
-首次部署 Files 后，安装左侧：`pwsh -NoProfile -File .\scripts\install-sidebar.ps1`。脚本会在当前 Herdr-DIY 上更新对应侧栏引用并备份旧布局，不再额外创建另一个自定义布局；同名 mod 存在时拒绝覆盖。
+## 更新已有的完整 DIY 安装
 
-以下为 Files mod 的说明。
+仓库中的 `layouts/` 和 `mods/` 保存布局和组件源码。已有完整安装的机器可用 PowerShell 7 运行以下命令。脚本会备份目标文件，更新布局和组件，并保留已有设置。同步前请先比对安装目录中的独立补丁。
+
+```powershell
+pwsh -NoProfile -File .\scripts\sync-herdr-019.ps1
+```
+
+下方的 Files 安装脚本只安装文件面板。侧栏和 Git 组件的首次安装分别见 [侧栏说明](docs/sidebar-validation.md) 和 [Git 说明](docs/git/VALIDATION.md)。
+
+## 远程分支和终端编号
+
+在 Git & PR → Refs → Branches 中切换 Local 和 Remotes，可按完整分支名搜索。Remotes 读取本地远程跟踪引用。Reload 重读本地数据，Fetch all 执行 `git fetch --all --prune`。选择远程分支可复制名称、在 Graph 查看提交、切换已有跟踪分支或创建跟踪分支。多个本地分支跟踪同一远程时请在 Local 选择。不会覆盖同名分支或删除云端分支。
+
+终端编号只显示在 Pane 标题，Agents 列表不加编号。点击编号复制完整地址，跨机器时包含机器前缀。标题组件基于 Herdr 0.1.21 内置 sheet-pane，位于 `mods/better-sidebar/views/pane.js`。更新官方布局时需一并对照该组件。独立实例测试要求见 [AGENTS.md](AGENTS.md)。
+
+## Agent Messages
+
+点击左侧 **Agents → Messages**，在右侧查看通信时间线。**Sources** 可选择 Codex 和 Claude Code 的 JSONL 文件、加载 Codex 子会话或读取指定 Herdr 终端里的消息标记。**To → Send** 单独选择当前 Agent。**Back** 返回之前的面板。Agents 列表不显示编号，收件人选择器保留地址以区分同名目标。
+
+需要 PATH 中可用的 Python 3，本机验证版本为 3.13。面板发出的消息和通过 DIY 入口发送的消息以明文保存在当前应用目录的 `data/diy-msg-*.json`，请勿发送密钥。历史导入不另存原始会话。[数据来源、Agent 接入与验证范围](docs/agent-messages.md)
+
+## Needs you
+
+Agent 报告 `blocked` 时，侧栏显示问题摘要。短问题可直接选择，Details 在右侧展开终端预览和已识别的选项，Back 恢复之前的面板或隐藏状态。带 ↗ 的选项只定位到原 Pane，长期授权需要在那里确认。
+
+快捷回答适用于能从已连接的终端画面识别的 Codex、Claude Code 单选菜单。识别依赖编号、光标和英文底部提示。未识别、多选、自由输入或无法读取画面时，请使用 Open pane。每次按键前重新检查等待状态、目标、问题和光标，无法确认移动结果时停止。终端读取与按键分发是独立操作，请避免同时在原终端回答同一问题。问题正文不写入共享配置。
+
+## Files
 
 一个合并后的原生 Files mod，不需要另外安装两个上游 mod。
 
@@ -21,7 +48,7 @@
 
 上游提交及许可证见 [NOTICE](mods/files-icons-markdown/NOTICE)。
 
-## 安装
+## 单独安装 Files
 
 需要运行中的 Herdr App；本机已按 0.1.21 同步，安装脚本使用 PowerShell 7。
 

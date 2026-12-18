@@ -1,5 +1,7 @@
 .tmp/
 .worktrees/
+__pycache__/
+diy-msg-*.json
 
 mods/**/gpui-kit.d.ts
 mods/**/jsconfig.json

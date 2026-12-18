@@ -9,14 +9,14 @@ $work = $layout.children | Where-Object id -eq 'work'
 $body = $work.children | Where-Object id -eq 'work-body'
 $terminal = $body.children | Where-Object id -eq 'main'
 $pane = $terminal.content.pane
-if (!$pane.header -or $pane.header.content.mod -notin @('pane', 'sheet-pane')) {
+if (!$pane.header -or ($pane.header.content.mod -notin @('pane', 'sheet-pane') -and !($pane.header.content.mod -eq 'better-sidebar' -and $pane.header.content.props.view -eq 'pane'))) {
     throw 'The Herdr-DIY terminal header has a different composition.'
 }
 if (!(Test-Path -LiteralPath (Join-Path $appHome 'mods/sheet-pane/main.js'))) {
     throw 'This update requires the built-in sheet-pane mod.'
 }
 
-$pane.header.content.mod = 'sheet-pane'
+$pane.header.content = [ordered]@{ mod = 'better-sidebar'; props = [ordered]@{ view = 'pane' } }
 $pane.header.program_background = $true
 $pane.header.height = 32
 $pane.gap = 1
@@ -65,7 +65,39 @@ if (!($body.children | Where-Object id -eq 'sheet-left-margin')) {
     $body.children = @($margin) + @($body.children)
 }
 
+$panel = $body.children | Where-Object id -eq 'panel'
+$stack = $panel.children | Where-Object id -eq 'panel-body'
+if ($stack.type -ne 'stack') { throw 'Missing right panel stack.' }
+foreach ($id in 'needs', 'messages') {
+    $view = $stack.children | Where-Object id -eq $id
+    if (!$view) {
+        $stack.children += [ordered]@{
+            id = $id; type = 'block'
+            content = [ordered]@{ mod = 'better-sidebar'; props = [ordered]@{ view = $id } }
+        }
+    } elseif ($view.content.mod -ne 'better-sidebar' -or $view.content.props.view -ne $id) {
+        throw "The $id panel ID is already in use."
+    }
+}
+
 $existing = @(
+    'mods/better-sidebar/main.js'
+    'mods/better-sidebar/views/ui.js'
+    'mods/git-panel/menu.js'
+    'mods/better-sidebar/git/checkouts.js'
+    'mods/better-sidebar/views/footer.js'
+    'mods/better-sidebar/views/lists.js'
+    'mods/better-sidebar/mod.schema.json'
+    'mods/better-changes/git/model.js'
+    'mods/better-changes/main.js'
+    'mods/better-changes/syntax.js'
+    'mods/git-panel/config.js'
+    'mods/git-panel/log.js'
+    'mods/git-panel/main.js'
+    'mods/git-panel/prs.js'
+    'mods/git-panel/prwrites.js'
+    'mods/git-panel/refs.js'
+    'mods/git-panel/render.js'
     'mods/better-sidebar/views/spaces.js'
     'mods/better-sidebar/views/agents.js'
     'mods/files-icons-markdown/main.js'
@@ -73,14 +105,39 @@ $existing = @(
     'mods/better-changes/git/reads.js'
     'mods/better-changes/views/sidebar.js'
 )
-$helpers = @('mods/files-icons-markdown/repo-status.js', 'mods/better-changes/repo-status.js')
+$helpers = @(
+    'mods/better-sidebar/views/messages.js'
+    'mods/better-sidebar/transport.js'
+    'mods/better-sidebar/agent_history.py'
+    'mods/better-sidebar/views/needs.js'
+    'mods/better-sidebar/views/pane.js'
+    'mods/better-sidebar/defaults.js'
+    'mods/better-sidebar/icons/arrow-down-a-z.svg'
+    'mods/better-sidebar/icons/grip-vertical.svg'
+    'mods/files-icons-markdown/repo-status.js'
+    'mods/better-changes/repo-status.js'
+)
+# Update only the upstream metadata fields. Keep installed settings and overlay sizes.
+$metadata = @{}
+foreach ($name in 'better-sidebar', 'better-changes', 'git-panel') {
+    $file = "mods/$name/mod.json"
+    $installed = Get-Content -LiteralPath (Join-Path $appHome $file) -Raw | ConvertFrom-Json -AsHashtable
+    $current = Get-Content -LiteralPath (Join-Path $source $file) -Raw | ConvertFrom-Json -AsHashtable
+    if ($current.version) { $installed.version = $current.version }
+    if ($name -eq 'better-sidebar') {
+        $installed.settings ??= @{}
+        $installed.settings.agent_name ??= $current.settings.agent_name
+    }
+    if ($name -eq 'git-panel') { $installed.palette ??= $current.palette }
+    $metadata[$file] = $installed
+}
 foreach ($file in $existing) {
     if (!(Test-Path -LiteralPath (Join-Path $appHome $file))) {
         throw "The existing Herdr-DIY installation is missing $file."
     }
 }
 $backup = Join-Path $appHome ('backups/herdr-019-' + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
-foreach ($file in @('layouts/Herdr-DIY.json') + $existing + $helpers) {
+foreach ($file in @('layouts/Herdr-DIY.json') + $existing + $helpers + @($metadata.Keys)) {
     $target = Join-Path $appHome $file
     if (Test-Path -LiteralPath $target) {
         $saved = Join-Path $backup $file
@@ -92,9 +149,12 @@ try {
     foreach ($file in $helpers + $existing) {
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $appHome $file)
     }
+    foreach ($file in $metadata.Keys) {
+        $metadata[$file] | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath (Join-Path $appHome $file) -Encoding utf8
+    }
     $layout | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath $layoutPath -Encoding utf8
 } catch {
-    foreach ($file in @('layouts/Herdr-DIY.json') + $existing + $helpers) {
+    foreach ($file in @('layouts/Herdr-DIY.json') + $existing + $helpers + @($metadata.Keys)) {
         $saved = Join-Path $backup $file
         $target = Join-Path $appHome $file
         if (Test-Path -LiteralPath $saved) {

@@ -251,6 +251,8 @@ export function renderPanel(v, cx) {
   const graph = v.tab === "graph";
   v.mono = String(mono);
   hits(v);
+  // No border on the root: the pane or the overlay around it draws the frame. The corners stay
+  // rounded because a square background pokes past the overlay's rounded corners.
   return v_flex()
     .id("git-panel")
     .size_full()
@@ -259,8 +261,6 @@ export function renderPanel(v, cx) {
     .rounded(10)
     .overflow_hidden()
     .bg(t.background)
-    .border_1()
-    .border_color(t.border)
     .text_color(t.foreground)
     .text_size(14)
     .on_size_change((size, cx) => {

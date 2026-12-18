@@ -5,6 +5,18 @@ import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Popover } from "gpui-base";
 import { theme } from "herdr";
 
+export function terminalBadge(address, t) {
+  return div().id("terminal-" + address).flex_none().px(5).py(1).rounded(4)
+    .text_size(11).font_medium().text_color(t.accent).bg(t.accent + "18")
+    .cursor_pointer().hover(s => s.bg(t.accent + "30"))
+    .tooltip("Copy " + address).accessibility_label("Copy terminal address " + address)
+    .on_click((_e, cx) => {
+      cx.stop_propagation();
+      cx.write_to_clipboard(address);
+    })
+    .child(address.split("/").pop());
+}
+
 // Plain px: Herdr scales a mod's sizes by zoom itself.
 export const TEXT = {
   badge: 10,

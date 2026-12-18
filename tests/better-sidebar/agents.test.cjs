@@ -6,7 +6,8 @@ const vm = require("node:vm");
 const runtime = path.join(__dirname, "../../mods/better-sidebar");
 
 function harness(view) {
-  const live = { agents: [], spaces: [], shared: {}, commands: [], root: null };
+  const live = { agents: [], spaces: [], shared: {}, commands: [], root: null, terminals: [] };
+  const stored = {};
   const overlays = [],
     order = [],
     commands = [];
@@ -42,7 +43,7 @@ function harness(view) {
     h_flex: element,
     Popover: { new: element },
     agents: () => live.agents,
-    terminals: () => [],
+    terminals: () => live.terminals,
     panes: () => [],
     focused: () => null,
     spaces: () => live.spaces,
@@ -60,16 +61,26 @@ function harness(view) {
     closeOverlay() {},
     props: () => ({ view }),
     window: () => ({ platform: "macos" }),
+    terminalRows: () => null,
+    checking: () => false,
     layoutOptions: () => ({}),
     layout: () => live.root ?? { id: "sidebar", size: { px: 268 } },
     updates: () => ({ app: { ready: live.updateReady } }),
     nextCommand: () => new Promise((resolve) => live.commands.push(resolve)),
-    localStorage: { getItem: () => null, setItem() {} },
+    localStorage: {
+      getItem: (key) => stored[key] ?? null,
+      setItem: (key, value) => {
+        stored[key] = String(value);
+      },
+      removeItem: (key) => {
+        delete stored[key];
+      },
+    },
     appHome: () => "/app",
     readTextFile: async (file) => live.files?.[file] ?? null,
   };
   vm.createContext(context);
-  return { live, overlays, order, commands, context };
+  return { live, stored, overlays, order, commands, context };
 }
 
 function read(file) {
@@ -81,7 +92,7 @@ function read(file) {
 
 function load(h, file, name) {
   if (!h.kitLoaded) {
-    vm.runInContext(read("views/find-node.js") + read("views/ui.js"), h.context);
+    vm.runInContext(read("settings.js") + read("defaults.js") + read("views/find-node.js") + read("views/ui.js") + read("views/needs.js"), h.context);
     h.kitLoaded = true;
   }
   const source = read(file);
@@ -96,7 +107,7 @@ const find = (node, id) =>
   node?.id === id ? node : node?.nodes?.map((n) => find(n, id)).find(Boolean);
 const strings = (node) =>
   typeof node === "string" ? node : (node?.nodes ?? []).map(strings).join(" ");
-const cx = { timer: { every() {} }, notify() {}, stop_propagation() {}, focus_handle: () => ({}) };
+const cx = { timer: { every() {} }, notify() {}, stop_propagation() {}, focus_handle: () => ({}), spawn() {} };
 
 function agents(sort) {
   const h = harness("agents");
@@ -142,6 +153,7 @@ const rows = (tree) => find(tree, "ag-list").nodes.map((n) => n.id);
 
 test("agent rows prefer their own live title and fall back to tab and program names", () => {
   const { h, mod } = agents("grouped");
+  mod.nameBy = JSON.parse(fs.readFileSync(path.join(runtime, "mod.json"), "utf8")).settings.agent_name;
   const [codex, claude, pathTitle, genericTitle, noTab] = h.live.agents;
   Object.assign(codex, {
     tab_name: "Shared tab", title: "修复 Graph", program: { name: "Codex", key: "codex" },
@@ -187,6 +199,7 @@ test("group by main space gathers worktrees under their main space", () => {
   assert.deepEqual(list, [
     "repo-repo1",
     "ag-t1",
+    "needs-t1",
     "ag-t2",
     "ag-t5",
     "ag-t6",
@@ -218,6 +231,7 @@ test("group by prefix reads the space and tab names, with the rest last", () => 
     "ag-t5",
     "prefix-none",
     "ag-t1",
+    "needs-t1",
     "ag-t4",
   ]);
   assert.deepEqual([...h.order], ["t6", "t3", "t2", "t5", "t1", "t4"]);
@@ -229,10 +243,52 @@ test("priority and group by space keep working, and pinned agents stay on top", 
   const { mod, h } = agents("priority");
   assert.equal(rows(mod.render(cx))[0], "sec-4");
   h.live.shared["agents.sort"] = "grouped";
-  mod.setPins(["t5"]);
+  h.live.agents.find((a) => a.address === "t5").pinned = true;
   assert.deepEqual(rows(mod.render(cx)).slice(0, 4), ["pinned", "ag-t5", "sp-shop", "ag-t1"]);
   h.live.shared["agents.sort"] = "prefix";
   assert.deepEqual(rows(mod.render(cx)).slice(0, 2), ["pinned", "ag-t5"]);
+});
+
+test("a done agent ranks as idle as soon as Herdr reports idle", () => {
+  const { mod } = agents("priority");
+  const agent = { address: "done-agent", status: "done" };
+  assert.equal(mod.rank(agent), 3);
+  agent.status = "idle";
+  assert.equal(mod.rank(agent), 1);
+});
+
+test("agents sharing a tab use their own live terminal titles", () => {
+  const { h, mod } = agents("grouped");
+  const first = h.live.agents[0];
+  const second = { ...first, address: "t7", title: "Second task" };
+  first.title = "First task";
+  h.live.agents = [first, second];
+  h.context.panes = () => [
+    { tab: "a", terminal: "t1", title: "First task", focused: true },
+  ];
+  const view = mod.readView();
+  assert.equal(view.label(first), "First task");
+  assert.equal(view.label(second), "Second task");
+});
+
+test("a kept sub-agent focuses its pane, while a parked one peeks", () => {
+  const { h, mod } = agents("grouped");
+  h.live.terminals = [
+    { address: "t1", state: "live", name: "parent" },
+    { address: "kid", parent: "t1", state: "live", name: "child" },
+  ];
+  h.live.agents.push({ address: "kid", status: "working", pane: "p-kid" });
+  mod.listed = new Map([["kid", "working"]]);
+  let row = mod.subRow(h.context.theme(), { t: h.live.terminals[1], lines: [] }, null, false);
+  row.handlers.click();
+  assert.equal(h.commands.at(-1).name, "pane.focus");
+  assert.equal(h.commands.at(-1).args.terminal, "kid");
+  h.live.agents = h.live.agents.filter((a) => a.address !== "kid");
+  mod.render(cx);
+  mod.listed = new Map();
+  row = mod.subRow(h.context.theme(), { t: h.live.terminals[1], lines: [] }, null, false);
+  row.handlers.click();
+  assert.equal(h.commands.at(-1).name, "terminal.peek");
 });
 
 test("without parents published, main space grouping falls back to each space", () => {
@@ -281,7 +337,14 @@ test("Mod settings sits after Settings and opens Better Config, when it's instal
   await new Promise((resolve) => setTimeout(resolve, 0));
   assert.equal(notified, 1);
   const tree = footer.render();
-  assert.deepEqual(tree.nodes.map((n) => n.id), ["settings", "mod-settings", "machine"]);
+  const ids = tree.nodes.map((n) => n.id).filter((id) => typeof id === "string");
+  assert.deepEqual(ids, ["settings", "mod-settings", "machine"]);
+  assert.equal(tree.nodes.at(-1).id, "machine", "Add machine sits at the right end of the line");
+  assert.notEqual(
+    tree.nodes.at(-2).id,
+    "mod-settings",
+    "a gap between them puts Add machine at the right end",
+  );
   find(tree, "mod-settings").handlers.click({}, cx);
   assert.equal(h.commands[0].name, "mod.open");
   assert.equal(h.commands[0].args.name, "better-config");
@@ -326,4 +389,299 @@ test("Helpers follows the layout default and retains manual exceptions", () => {
   mod.toggleHelpers("other", cx);
   assert.equal(mod.helpersFolded("other"), true);
   assert.equal(new h.context.Agents().helpersFolded("other"), true);
+});
+
+test("agent_name: title names a row by the terminal's live title, falling back to its tab's name", async () => {
+  const h = harness("agents");
+  h.live.files = { "/app/mods/better-sidebar/mod.json": JSON.stringify({ settings: { agent_name: "title" } }) };
+  const mod = load(h, "views/agents.js", "Agents");
+  const pending = [];
+  mod.init({}, { ...cx, spawn: (fn) => pending.push(fn(cx)) });
+  assert.equal(mod.rowName({ tab_name: "2", title: "✳ Fix login redirect" }, "2"), "2", "the tab until the settings are read");
+  await Promise.all(pending);
+  assert.equal(mod.rowName({ tab_name: "2", title: "✳ Fix login redirect" }, "2"), "Fix login redirect");
+  assert.equal(mod.rowName({ tab_name: "Work", title: "" }, "Work"), "Work", "no title: the tab");
+  assert.equal(mod.rowName({ tab_name: "", title: "⠂ " }, "label"), "label", "a title that's only a spinner counts as none");
+});
+
+test("agent_name defaults to the tab's name, whatever the terminal's title", () => {
+  const h = harness("agents");
+  const mod = load(h, "views/agents.js", "Agents");
+  mod.init({}, cx);
+  assert.equal(mod.rowName({ tab_name: "Work", title: "Fix login redirect" }, "Work"), "Work");
+  assert.equal(mod.rowName({ tab_name: "", title: "Fix login redirect" }, "label"), "label");
+});
+
+test("a title that starts with a bracket keeps it, and Codex's marker goes", () => {
+  const h = harness("agents");
+  const mod = load(h, "views/agents.js", "Agents");
+  mod.init({}, cx);
+  mod.nameBy = "title";
+  assert.equal(mod.rowName({ tab_name: "2", title: "[web] login" }, "2"), "[web] login");
+  assert.equal(mod.rowName({ tab_name: "2", title: "[ ! ] Working" }, "2"), "Working");
+  assert.equal(mod.rowName({ tab_name: "2", title: "✳ Fix login" }, "2"), "Fix login");
+});
+
+test("a kept sub-agent shows once, under its parent", () => {
+  const { h, mod } = agents("grouped");
+  // The sub-agent has a pane, so it is in agents() and under its parent too.
+  h.live.agents.push({
+    address: "t9",
+    space: "shop",
+    space_name: "shop",
+    tab: "a",
+    status: "working",
+    pane: "p-t9",
+    seq: 2,
+  });
+  h.live.terminals = [
+    { address: "t9", parent: "t1", state: "live", name: "helper", program: { name: "Claude Code" } },
+  ];
+  const drawn = rows(mod.render(cx));
+  assert.ok(drawn.includes("sub-t9"), "it is under its parent");
+  assert.ok(!drawn.includes("ag-t9"), "it has no row of its own");
+});
+
+test("the pin button asks the core to pin the agent", () => {
+  const { h, mod } = agents("grouped");
+  const agent = h.live.agents.find((a) => a.address === "t5");
+  find(mod.pinButton(agent, h.context.theme()), "pin-t5").handlers.click({}, cx);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.commands.at(-1))), {
+    name: "terminal.pin",
+    args: { terminal: "t5", pinned: true },
+  });
+  agent.pinned = true;
+  find(mod.pinButton(agent, h.context.theme()), "pin-t5").handlers.click({}, cx);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.commands.at(-1))), {
+    name: "terminal.pin",
+    args: { terminal: "t5", pinned: false },
+  });
+});
+
+test("pins this mod kept are handed to the core, then dropped", () => {
+  const h = harness("agents");
+  h.stored["pins"] = JSON.stringify(["t5"]);
+  h.live.terminals = [{ address: "t5", state: "live", labels: {} }];
+  const mod = load(h, "views/agents.js", "Agents");
+  mod.init({}, cx);
+  mod.render(cx);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.commands.at(-1))), {
+    name: "terminal.pin",
+    args: { terminal: "t5", pinned: true },
+  });
+  assert.equal(h.stored["pins"], '["t5"]', "kept until the core says it is pinned");
+  // The core keeps the pin with the terminal; then this mod's own list is done.
+  h.live.terminals[0].labels["herdr.pinned"] = "1";
+  mod.render(cx);
+  assert.equal(h.stored["pins"], undefined, "the core holds them now");
+});
+
+test("a damaged saved state does not stop the list", () => {
+  const h = harness("agents");
+  h.stored["changed"] = "{not json";
+  h.stored["pins"] = "{not json";
+  const mod = load(h, "views/agents.js", "Agents");
+  mod.init({}, cx);
+  assert.equal(Object.keys(mod.changed).length, 0);
+  assert.equal(mod.pendingPins.length, 0);
+});
+
+test("render reads host state once and reuses pre-indexed lookups across rows", () => {
+  const { h, mod } = agents("grouped");
+  h.live.spaces = Array.from({ length: 10 }, (_, i) => ({
+    id: `sp${i}`,
+    name: `space-${i}`,
+    tabs: [{ id: `tb${i}`, name: `tab-${i}` }],
+  }));
+  h.live.agents = Array.from({ length: 10 }, (_, i) => ({
+    address: `t${i}`,
+    space: `sp${i}`,
+    space_name: `space-${i}`,
+    tab: `tb${i}`,
+    status: i % 2 ? "working" : "idle",
+    pane: `p${i}`,
+    seq: i,
+  }));
+  h.live.terminals = Array.from({ length: 10 }, (_, i) => ({
+    address: `sub${i}`,
+    parent: `t${i}`,
+    state: "live",
+    name: `helper-${i}`,
+    program: { name: "Claude Code" },
+  }));
+  const counts = { spaces: 0, panes: 0, terminals: 0, agents: 0, focused: 0, shared: 0 };
+  for (const name of Object.keys(counts)) {
+    const orig = h.context[name];
+    h.context[name] = (...args) => {
+      counts[name]++;
+      return orig(...args);
+    };
+  }
+  const tree = mod.render(cx);
+  assert.deepEqual(counts, { spaces: 1, panes: 1, terminals: 1, agents: 1, focused: 1, shared: 1 });
+  assert.ok(find(tree, "sub-sub0"));
+});
+
+test("only pane badges show and copy full terminal addresses without changing focus", () => {
+  for (const address of ["t47", "server/t4a"]) {
+    const { h, mod } = agents("grouped");
+    h.live.agents[0].address = address;
+    h.context.props = () => ({ pane: "p1" });
+    h.context.panes = () => [{ pane: "p1", terminal: address, title: "Task" }];
+    const pane = load(h, "views/pane.js", "Pane");
+    for (const row of [mod.render(cx), mod.railRow(h.live.agents[0], h.context.theme())]) {
+      assert.ok(!find(row, "terminal-" + address));
+    }
+    {
+      const tree = pane.render();
+      const badge = find(tree, "terminal-" + address);
+      assert.ok(badge);
+      assert.equal(strings(badge).trim(), address.split("/").pop());
+      const events = [];
+      badge.handlers.click({}, { stop_propagation: () => events.push("stop"), write_to_clipboard: text => events.push(text) });
+      assert.deepEqual(events, ["stop", address]);
+    }
+    h.context.panes = () => [{ pane: "p1", terminal: null, name: "Files" }];
+    assert.ok(!find(pane.render(), "terminal-" + address));
+  }
+});
+
+function waitingMenu(app = "codex") {
+  const { h, mod } = agents("priority");
+  const a = h.live.agents[0];
+  Object.assign(a, { app, since: 100, title: "Build preview" });
+  const footer = app === "codex" ? "Press enter to confirm or esc to cancel" : "Esc to cancel · Tab to amend";
+  const marker = app === "codex" ? "›" : "❯";
+  let lines = ["Run tests?", marker + " 1. Yes", "2. No", footer];
+  const queued = [], warnings = [];
+  const ctx = { ...cx, timer: { after(_, fn) { queued.push(fn); } } };
+  h.context.notify = n => warnings.push(n);
+  h.context.terminalRows = (address, from, count) => {
+    assert.equal(address, a.address);
+    return { total: lines.length, rows: lines.slice(from, from + count).map(line => ({
+      cells: [...line].map(text => ({ text })), wrapped: false,
+    })) };
+  };
+  h.live.root = { id: "root", children: [{ id: "panel", children: [{ id: "panel-body", active: "changes" }] }] };
+  const detail = vm.runInContext("new Needs()", h.context);
+  return { a, h, mod, detail, ctx, lines, warnings, footer, queued,
+    button(id) { return find(mod.render(cx), id); },
+    tick() { queued.shift()(ctx); },
+    keys() { return h.commands.filter(c => c.name === "terminal.send_key").map(c => c.args.keys); },
+  };
+}
+
+test("Needs you sends only to the blocked agent and checks focus before Enter", () => {
+  for (const app of ["codex", "claude-code"]) {
+    const m = waitingMenu(app);
+    const no = m.button("answer-t1-1");
+    assert.ok(no);
+    no.handlers.click({}, m.ctx);
+    no.handlers.click({}, m.ctx);
+    assert.deepEqual(m.keys(), ["down"]);
+    assert.equal(m.h.commands[0].args.terminal, "t1");
+    m.tick();
+    assert.deepEqual(m.keys(), ["down"]);
+    m.lines[1] = "1. Yes";
+    m.lines[2] = (app === "codex" ? "›" : "❯") + " 2. No";
+    m.tick();
+    assert.deepEqual(m.keys(), ["down", "enter"]);
+    m.a.status = "working";
+    m.tick();
+    assert.equal(m.warnings.length, 0);
+    assert.ok(!m.button("needs-t1"));
+  }
+});
+
+test("Needs you refuses stale answers on any session, menu, or cursor change", () => {
+  for (const change of [m => m.a.seq++, m => m.a.status = "idle", m => m.a.pane = "another",
+    m => m.lines[0] = "Delete files?", m => m.lines[2] = "2. Other",
+    m => m.lines[1] = "1. Yes", m => m.h.context.terminalRows = () => null]) {
+    const m = waitingMenu();
+    const yes = m.button("answer-t1-0");
+    change(m);
+    yes.handlers.click({}, m.ctx);
+    assert.deepEqual(m.keys(), []);
+    assert.equal(m.warnings.length, 1);
+  }
+  const m = waitingMenu();
+  m.button("answer-t1-1").handlers.click({}, m.ctx);
+  m.lines[0] = "A different request?";
+  m.tick();
+  assert.deepEqual(m.keys(), ["down"]);
+});
+
+test("Needs you displays full commands in Details, routes lasting consent to the pane and restores Changes", () => {
+  const m = waitingMenu();
+  m.lines.splice(0, 4, "Would you like to run the following command?", "Reason: verify tests", "$ npm test",
+    "› 1. Yes, proceed (y)", "2. Yes, and don't ask again for commands that start with npm", "3. No (esc)", m.footer);
+  const summary = m.button("needs-t1");
+  assert.match(strings(summary), /npm test/);
+  assert.ok(!find(summary, "answer-t1-0"));
+  find(summary, "details-t1").handlers.click({}, m.ctx);
+  assert.equal(m.h.commands[0].args.child, "needs");
+  const full = m.detail.render();
+  assert.match(strings(full), /Reason: verify tests/);
+  assert.doesNotMatch(JSON.stringify(m.h.live.shared), /npm test/);
+  find(full, "choice-1").handlers.click({}, m.ctx);
+  assert.equal(m.h.commands.at(-1).name, "pane.focus");
+  assert.deepEqual(m.keys(), []);
+  find(full, "choice-0").handlers.click({}, m.ctx);
+  assert.deepEqual(m.keys(), ["enter"]);
+  m.a.status = "working";
+  assert.match(strings(m.detail.render()), /no longer active/);
+  find(full, "needs-close").handlers.click({}, m.ctx);
+  assert.equal(m.h.commands.at(-1).args.child, "changes");
+});
+
+test("Claude command context and unrecognized screens fail closed", () => {
+  const m = waitingMenu("claude-code");
+  m.lines.splice(0, 1, "Bash command", "npm test", "Do you want to proceed?");
+  m.button("details-t1").handlers.click({}, m.ctx);
+  assert.match(strings(m.detail.render()), /npm test/);
+  assert.ok(find(m.detail.render(), "choice-0"));
+  m.lines.shift();
+  assert.ok(!find(m.detail.render(), "choice-0"));
+  m.lines.push("new output");
+  assert.match(strings(m.detail.render()), /Preview only/);
+  m.h.context.terminalRows = () => null;
+  assert.ok(find(m.detail.render(), "needs-pane"));
+  assert.deepEqual(m.keys(), []);
+});
+
+test("no answer when the cursor never moves or a numbered menu is incomplete", () => {
+  const m = waitingMenu();
+  m.button("answer-t1-1").handlers.click({}, m.ctx);
+  for (let i = 0; i < 6; i++) m.tick();
+  assert.deepEqual(m.keys(), ["down"]);
+  assert.equal(m.warnings.length, 1);
+  m.lines[2] = "3. No";
+  assert.ok(!m.button("answer-t1-0"));
+  m.lines[2] = "2. No";
+  m.a.app = "other";
+  assert.ok(!m.button("answer-t1-0"));
+});
+
+test("short Codex command offers one-time answers and Back restores a hidden panel", () => {
+  const m = waitingMenu();
+  m.h.live.root.children[0].hidden = true;
+  m.lines.splice(0, 4, "Would you like to run the following command?", "$ npm test",
+    "› 1. Yes, proceed (y)", "2. Yes, and don't ask again", "3. No (esc)", m.footer);
+  assert.ok(m.button("answer-t1-0"));
+  assert.ok(!m.button("answer-t1-1"));
+  assert.ok(m.button("answer-t1-2"));
+  m.button("details-t1").handlers.click({}, m.ctx);
+  find(m.detail.render(), "needs-close").handlers.click({}, m.ctx);
+  assert.equal(m.h.commands.at(-1).name, "layout.hide");
+  m.lines[1] = "$ npm test…";
+  assert.ok(!m.button("answer-t1-0"));
+});
+
+test("Messages opens the right stack and remembers the previous panel without focusing a pane", () => {
+  const { h, mod } = agents("priority");
+  h.live.root = { id: "root", children: [{ id: "panel", children: [{ id: "panel-body", active: "changes" }] }] };
+  find(mod.render(cx), "open-messages").handlers.click({}, cx);
+  assert.equal(h.live.shared["better-sidebar.messages.previous"], "changes");
+  assert.deepEqual(h.commands.map(c => c.name), ["layout.select", "layout.show"]);
+  assert.equal(h.commands[0].args.child, "messages");
 });

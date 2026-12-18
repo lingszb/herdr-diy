@@ -1,1 +1,12 @@
-{ "place": "none", "overlay": { "width": 0.9, "height": 0.9 } }
+{
+  "place": "none",
+  "overlay": { "width": 0.9, "height": 0.9 },
+  "palette": [
+    {
+      "title": "Git panel",
+      "command": "mod.open",
+      "args": { "name": "git-panel" },
+      "words": "git graph branches tags stashes pull requests config"
+    }
+  ]
+}

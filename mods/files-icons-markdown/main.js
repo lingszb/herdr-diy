@@ -3,17 +3,10 @@ import { repoStatus } from "./repo-status.js";
 // Local changes: isolated asset paths, inline Markdown only, guarded reads; see NOTICE.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, openOverlay, closeOverlay, notify } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking, props, openOverlay, closeOverlay, notify } from "herdr";
 
 import ICONS from "./icons.js";
 
-function location() {
-  const space = spaces().find(s => s.active), f = focused();
-  const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-  const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
-}
-const key = () => JSON.stringify(location());
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 // Markdown files render formatted in the preview instead of as source.
 const MARKDOWN = /\.(md|mdx|markdown)$/i;
@@ -156,14 +149,17 @@ export default class Files extends View {
       return;
     }
     this.saved = new Map();
+    this.lastPaneByTab = new Map();
+    this.lastCwdByTab = new Map();
+    this.lastCwdBySpace = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
-    this.scroll = VirtualListScrollHandle.new();
     this.treeFocus = cx.focus_handle();
+    if (checking()) return;
     this.refresh(cx);
     cx.timer.every(10000, cx => {
       // A live watcher refreshes local directories as they change. Poll remote
       // and unsupported directories, and reconcile after a missed notification.
-      if (key() !== this.context?.key || !this.watched || Date.now() - this.lastFullRefresh >= 60000) this.refresh(cx);
+      if (this.key() !== this.context?.key || !this.watched || Date.now() - this.lastFullRefresh >= 60000) this.refresh(cx);
       else if (this.dirtyAfter) this.refresh(cx, this.dirtyAfter);
     });
   }
@@ -202,8 +198,49 @@ export default class Files extends View {
     });
   }
 
+  location() {
+    const space = spaces().find(s => s.active), f = focused();
+    const allPanes = panes();
+    const pane = f?.pane ? allPanes.find(p => p.pane === f.pane) : null;
+    const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
+    const spaceId = space?.id;
+    const tabId = f?.tab ?? null;
+
+    const liveCwd = pane?.cwd || f?.cwd;
+    if (liveCwd) {
+      if (tabId && pane?.pane) this.lastPaneByTab.set(tabId, pane.pane);
+      if (tabId) this.lastCwdByTab.set(tabId, liveCwd);
+      if (spaceId) this.lastCwdBySpace.set(spaceId, liveCwd);
+      return { cwd: liveCwd, on, space: spaceId };
+    }
+
+    // A mod pane (e.g. jing-show, markdown-browser) has no terminal/cwd of its own:
+    // keep the active tab/space's terminal folder instead of jumping to space.folder.
+    if (pane && !pane.terminal) {
+      const lastPaneId = tabId ? this.lastPaneByTab.get(tabId) : null;
+      const lastPane = lastPaneId ? allPanes.find(p => p.pane === lastPaneId && p.tab === tabId && p.cwd) : null;
+      const tabTerminal = lastPane ?? (tabId ? allPanes.find(p => p.tab === tabId && p.terminal && p.cwd) : null);
+      const tabIds = space ? new Set((space.tabs ?? []).map(t => t.id)) : null;
+      const spaceTerminal = tabIds ? allPanes.find(p => tabIds.has(p.tab) && p.terminal && p.cwd) : null;
+      const cwd =
+        tabTerminal?.cwd
+        || (tabId ? this.lastCwdByTab.get(tabId) : null)
+        || (spaceId && this.context?.space === spaceId ? this.context.cwd : null)
+        || (spaceId ? this.lastCwdBySpace.get(spaceId) : null)
+        || spaceTerminal?.cwd
+        || space?.folder;
+      return { cwd, on, space: spaceId };
+    }
+
+    return { cwd: space?.folder, on, space: spaceId };
+  }
+
+  key() {
+    return JSON.stringify(this.location());
+  }
+
   current(context) {
-    return this.context === context && key() === context.key;
+    return this.context === context && this.key() === context.key;
   }
 
   readFolder(path, context) {
@@ -242,12 +279,13 @@ export default class Files extends View {
   }
 
   refresh(cx, after = 0) {
-    const { cwd, on } = location(), next = key();
-    if (next !== this.context?.key) {
+    const loc = this.location(), { cwd, on, space } = loc, next = JSON.stringify(loc);
+    const changed = next !== this.context?.key;
+    if (changed) {
       this.folderWatch?.cancel?.();
       if (this.context) this.saved.set(this.context.key, { folders: this.folders, file: this.file, scroll: this.scroll, selected: this.selected });
       const saved = this.saved.get(next);
-      this.context = { key: next, cwd, on }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
+      this.context = { key: next, cwd, on, space }; this.root = cwd; this.on = on; this.entries = new Map(); this.folders = new Set(saved?.folders);
       this.pending = new Set(); this.marks = {}; this.show(null); this.watched = null; this.error = null; this.limited = false;
       this.loading = false;
       this.dirtyFolders = new Set();
@@ -257,7 +295,7 @@ export default class Files extends View {
       this.treeSnapshot = null;
       if (saved?.file) this.show(saved.file, cx);
     }
-    if (!cwd || this.loading || window()?.active === false) return;
+    if (!cwd || this.loading || (!changed && window()?.active === false)) return;
     const context = this.context;
     const folders = after ? [...this.dirtyFolders] : ["", ...this.folders];
     this.dirtyFolders.clear();
@@ -511,7 +549,18 @@ export default class Files extends View {
           .when(index === this.menuIndex, row => row.bg(t.selected)).hover(s => s.bg(t.hover))
           .on_click((_e, cx) => copy(index, cx)).child(label)));
     }
-    if (key() !== this.context?.key) this.refresh(cx);
+    if (checking()) return div();
+    if (this.key() !== this.context?.key) {
+      // A new folder may need a scroll handle, which GPUI cannot create during render.
+      if (!this.pendingRefresh) {
+        this.pendingRefresh = cx.timer.after(0, cx => {
+          this.pendingRefresh = null;
+          this.refresh(cx);
+          cx.notify();
+        });
+      }
+      return div().size_full();
+    }
     const t = theme(), dark = Boolean(settings().dark);
     return v_flex().id("files").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)

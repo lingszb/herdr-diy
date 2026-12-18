@@ -1,6 +1,7 @@
 {
   "$schema": "./mod.schema.json",
-  "version": "3.3.0",
+  "version": "3.10.0",
   "place": "none",
+  "settings": { "agent_name": "title" },
   "title": "Better Sidebar"
 }
