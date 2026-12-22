@@ -63,21 +63,22 @@ function shownPanel(panel, body) {
   return panel && !panel.hidden ? body?.active ?? null : null;
 }
 
-// Messages sits in the tab row beside Files and Changes, with their own
+// Messages and Usage sit in the tab row beside Files and Changes, with their own
 // icons, and open the panels inside the right-hand stack.
 export const PANEL_BUTTONS = {
   files: { label: "Files", icon: "mods/files/file.svg" },
   changes: { label: "Changes", icon: "mods/changes/changes.svg" },
   messages: { label: "Messages", icon: "mods/better-sidebar/icons/messages.svg" },
+  usage: { label: "Usage", icon: "mods/better-sidebar/icons/usage.svg" },
 };
-const PANEL_ORDER = ["files", "changes", "messages"];
-const PANEL_LABEL_WIDTH = { files: 64, changes: 86, messages: 96 };
+const PANEL_ORDER = ["files", "changes", "messages", "usage"];
+const PANEL_LABEL_WIDTH = { files: 64, changes: 86, messages: 96, usage: 78 };
 const PANEL_ICON_WIDTH = 32;
 // The welcome screen's "workspace.panels" list only knows files and changes. The
 // DIY panels always sit beside them (and are in that stack), even when the list is
 // empty, predates them, or was saved by the welcome screen from that list alone.
 const WELCOME_PANELS = ["files", "changes"];
-const DIY_PANELS = ["messages"];
+const DIY_PANELS = ["messages", "usage"];
 
 function savedPanels() {
   try {

@@ -196,6 +196,14 @@
                         "mod": "better-sidebar",
                         "props": { "view": "messages" }
                       }
+                    },
+                    {
+                      "id": "usage",
+                      "type": "block",
+                      "content": {
+                        "mod": "better-sidebar",
+                        "props": { "view": "usage" }
+                      }
                     }
                   ],
                   "active": "files"

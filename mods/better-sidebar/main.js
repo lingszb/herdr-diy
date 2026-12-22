@@ -14,8 +14,9 @@ import { Pane } from "./views/pane.js";
 import { Tabs } from "./views/tabs.js";
 import { FilePreview } from "./views/file-preview.js";
 import { Peek } from "./views/peek.js";
+import { Usage } from "./views/usage.js";
 
-const PARTS = { messages: Messages, needs: Needs, pane: Pane, peek: Peek, tabs: Tabs, "file-preview": FilePreview, lists: Lists, agents: Agents, footer: Footer, "panel-toggle": PanelToggle };
+const PARTS = { messages: Messages, needs: Needs, pane: Pane, peek: Peek, tabs: Tabs, usage: Usage, "file-preview": FilePreview, lists: Lists, agents: Agents, footer: Footer, "panel-toggle": PanelToggle };
 
 export default class BetterSidebar extends View {
   init(given, cx) {

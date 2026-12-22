@@ -141,23 +141,23 @@ test("hidden tabs popup prefers OSC 7501 report.title and uses better-sidebar ta
   assert.doesNotMatch(text, /chrome-devtools-mcp/);
 });
 
-test("Messages sits beside Files and Changes in the tab row with their own icons", () => {
+test("Messages and Usage sit beside Files and Changes in the tab row with their own icons", () => {
   const { live, mod, commands } = harness();
   live.shared["workspace.panels"] = ["files", "changes"];
   mod.init({}, cx);
   live.spaces = [{ id: "s1", active: true, tabs: [{ id: "tb1", name: "Codex", named: true, active: true, status: "idle" }] }];
   live.root = { id: "root", children: [{ id: "panel", hidden: false, children: [{ id: "panel-body", active: "files" }] }] };
   const tree = mod.render(cx);
-  const ids = ["panel-files", "panel-changes", "panel-messages"].map((id) => find(tree, id));
-  assert.ok(ids.every(Boolean), "all three panel buttons render");
+  const ids = ["panel-files", "panel-changes", "panel-messages", "panel-usage"].map((id) => find(tree, id));
+  assert.ok(ids.every(Boolean), "all four panel buttons render");
   const walk = (n) => (n && typeof n === "object" ? [n, ...(n.nodes ?? []).flatMap(walk)] : []);
   const order = walk(tree).filter((n) => typeof n.id === "string" && n.id.startsWith("panel-"))
     .map((n) => n.id);
-  assert.deepEqual(order, ["panel-files", "panel-changes", "panel-messages"]);
-  // Clicking Messages opens that stack child and shows the panel.
-  find(tree, "panel-messages").handlers.click({}, cx);
+  assert.deepEqual(order, ["panel-files", "panel-changes", "panel-messages", "panel-usage"]);
+  // Clicking Usage opens that stack child and shows the panel.
+  find(tree, "panel-usage").handlers.click({}, cx);
   assert.deepEqual(JSON.parse(JSON.stringify(commands)), [
-    { name: "layout.select", args: { stack: "panel-body", child: "messages" } },
+    { name: "layout.select", args: { stack: "panel-body", child: "usage" } },
     { name: "layout.show", args: { id: "panel" } },
   ]);
 });
@@ -170,11 +170,11 @@ test("the DIY panel buttons stay when the welcome list only knows files and chan
   live.shared["workspace.panels"] = [];
   const empty = mod.render(cx);
   assert.ok(find(empty, "panel-messages"));
-  assert.ok(find(empty));
+  assert.ok(find(empty, "panel-usage"));
   assert.equal(find(empty, "panel-files"), undefined, "an explicit empty list still hides Files");
   live.shared["workspace.panels"] = ["files", "changes"];
   const legacy = mod.render(cx);
   assert.ok(find(legacy, "panel-files"));
   assert.ok(find(legacy, "panel-messages"));
-  assert.ok(find(legacy));
+  assert.ok(find(legacy, "panel-usage"));
 });

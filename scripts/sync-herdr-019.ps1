@@ -72,7 +72,7 @@ if (!($body.children | Where-Object id -eq 'sheet-left-margin')) {
 $panel = $body.children | Where-Object id -eq 'panel'
 $stack = $panel.children | Where-Object id -eq 'panel-body'
 if ($stack.type -ne 'stack') { throw 'Missing right panel stack.' }
-foreach ($id in 'needs', 'messages') {
+foreach ($id in 'needs', 'messages', 'usage') {
     $view = $stack.children | Where-Object id -eq $id
     if (!$view) {
         $stack.children += [ordered]@{
@@ -122,10 +122,23 @@ $helpers = @(
     'mods/better-sidebar/views/tabs.js'
     'mods/better-sidebar/views/a2a.js'
     'mods/better-sidebar/views/file-preview.js'
+    'mods/better-sidebar/views/usage.js'
+    'mods/better-sidebar/usage_stats.py'
     'mods/better-sidebar/defaults.js'
     'mods/better-sidebar/icons/arrow-down-a-z.svg'
     'mods/better-sidebar/icons/grip-vertical.svg'
     'mods/better-sidebar/icons/messages.svg'
+    'mods/better-sidebar/icons/usage.svg'
+    'mods/better-sidebar/icons/agents/claude.svg'
+    'mods/better-sidebar/icons/agents/codex.svg'
+    'mods/better-sidebar/icons/agents/gemini.svg'
+    'mods/better-sidebar/icons/agents/openclaw.svg'
+    'mods/better-sidebar/icons/agents/kimi.svg'
+    'mods/better-sidebar/icons/agents/mcode.svg'
+    'mods/better-sidebar/icons/agents/copilot.svg'
+    'mods/better-sidebar/icons/agents/dsh.svg'
+    'mods/better-sidebar/icons/agents/qoder.svg'
+    'mods/better-sidebar/icons/agents/agy.svg'
     'mods/files-icons-markdown/repo-status.js'
     'mods/better-changes/repo-status.js'
 )

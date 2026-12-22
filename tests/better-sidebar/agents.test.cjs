@@ -768,10 +768,11 @@ test("short Codex command offers one-time answers and Back restores a hidden pan
   assert.ok(!m.choice(0));
 });
 
-test("Agents heading keeps no duplicate Messages shortcut after the tab row owns it", () => {
+test("Agents heading keeps no duplicate Messages or Usage shortcuts after the tab row owns them", () => {
   const { mod } = agents("priority");
   const tree = mod.render(cx);
   assert.equal(find(tree, "open-messages"), undefined);
+  assert.equal(find(tree, "open-usage"), undefined);
   assert.match(strings(tree), /^Agents\b/);
 });
 

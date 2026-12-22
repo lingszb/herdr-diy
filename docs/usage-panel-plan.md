@@ -1,0 +1,47 @@
+# Usage 面板分阶段实施计划（Issue #1）
+
+依据：GitHub Issue [#1](https://github.com/lingszb/herdr-diy/issues/1) 及本机 `CC Switch v4.0.60`（`C:\Users\ling\.cc-switch\cc-switch.db`，WAL 模式，`user_version = 31`）只读调研结论。
+
+## 安全与边界红线
+
+- 严格只读 SQLite URI `file:...?mode=ro`（`timeout=3.0`），**严禁使用 `?immutable=1`**（否则漏读 `.db-wal` 中未 checkpoint 的最新数据）。
+- 仅允许查询白名单表和列：
+  - `proxy_request_logs`：`request_id`, `created_at`, `status_code`, `data_source`, `app_type`, `provider_id`, `provider_type`, `model`, `request_model`, `pricing_model`, `pricing_tier`, `reasoning_effort`, `session_id`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `input_token_semantics`, `input_cost_usd`, `output_cost_usd`, `cache_read_cost_usd`, `cache_creation_cost_usd`, `total_cost_usd`, `cost_multiplier`, `latency_ms`, `first_token_ms`, `duration_ms`, `is_streaming`
+  - `usage_daily_rollups`：`date`, `app_type`, `provider_id`, `model`, `request_model`, `pricing_model`, `request_count`, `success_count`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `total_cost_usd`, `avg_latency_ms`, `input_token_semantics`
+  - `provider_health`：`provider_id`, `is_healthy`, `consecutive_failures`, `last_success_at`, `last_failure_at`, `updated_at`（跳过 `last_error`）
+  - `providers`（最小非敏感列）：`id`, `app_type`, `name`, `is_current`, `limit_daily_usd`, `limit_monthly_usd`（对 `name` 中邮箱做脱敏）
+- **严禁读取**：`settings_config`、`meta`、`error_message`、`last_error`、`settings.json` 及任何 `*_auth.json`、`*_accounts.json`、`codex-login-stash.json`。
+- 不联网、不写库、不依赖 `sqlite3.exe` CLI。
+
+## 口径归一化（必须遵守）
+
+- `input_token_semantics == 1`（如 `codex_session`、`agy/proxy`）：`input_tokens` **已包含** `cache_read_tokens`。归一化后：
+  - `uncached_input = max(0, input_tokens - cache_read_tokens)`
+  - `total_input = max(input_tokens, cache_read_tokens)`
+- `input_token_semantics == 2`（如 `claude/proxy`、`agy_session`、`workbuddy_session`）：`input_tokens` **不包含** `cache_read_tokens`。归一化后：
+  - `uncached_input = input_tokens`
+  - `total_input = input_tokens + cache_read_tokens`
+- `input_token_semantics == 0`（旧 rollup 记录）：按不含 `cache_read_tokens` 处理并在输出中标注 `mixed_semantics` / `unknown_semantics_rows` 提示。
+- 成本为价目表折算值（`total_cost_usd` 为 TEXT，按 float 累加），同步统计 `zero_cost_requests`（如 `codex-auto-review`）。
+
+## 阶段划分
+
+### Phase 1 — 只读数据采集器与测试（当前阶段）
+- 交付：`mods/better-sidebar/usage_stats.py` + `tests/usage_stats_test.py`
+- 要点：
+  - CLI：`python -I -B -X utf8 mods/better-sidebar/usage_stats.py --window today|7d|30d|all [--db <path>] [--fingerprint <prev>]`
+  - 缓存指纹包含 `.db` 与 `.db-wal` 的 `(size, mtime_ns)`；匹配时返回 `{ "unchanged": true, "fingerprint": "..." }` 跳过 SQL 聚合。
+  - `PRAGMA table_info(...)` 校验必要列与 `user_version`；库缺失、锁超时、损坏或 schema 变更时返回结构化降级 JSON（`status: "unavailable" | "degraded"`），绝不抛出未捕获异常或泄露原始路径以外的敏感信息。
+  - 自动拼接 `usage_daily_rollups` 与 `proxy_request_logs`（按日期边界去重，避免重叠日双算）。
+  - 合成 SQLite 测试覆盖：WAL 未 checkpoint 读取、语义 0/1/2 归一化、无重叠窗口拼接、指纹命中、缺失库/坏库/缺列降级、邮箱脱敏。
+
+### Phase 2 — Herdr-DIY `Usage` 右侧面板视图（下一阶段）
+- 交付：`mods/better-sidebar/views/usage.js`、注册 `main.js`、布局 `layouts/Herdr-DIY.json`、`scripts/sync-herdr-019.ps1`、入口按钮与单测。
+- 要点：
+  - 时间窗切换（Today / 7d / 30d / All），顶部 KPI（归一化 Token、缓存命中率、折算成本 + 口径标注、请求数/非 200 占比）。
+  - 按 `app_type` / Top `model` 分布、按日趋势条、可选 `provider_health`（仅在限额非空时显示预算条）。
+  - 仅在 `window()?.active && !panel?.hidden && panel-body.active === "usage"` 时每 30–60 秒轮询。
+
+### Phase 3 — 独立测试实例验收与二期规划
+- 独立 `HERDR_APP_HOME` 验证交互、切换、降级态、无报错（不碰日常窗口）。
+- 评估二期：`session_id` 反查项目路径与 pane 关联；实时额度/余额（需外部官方接口，不属 `cc-switch.db` 范围）。
