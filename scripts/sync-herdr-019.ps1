@@ -5,6 +5,10 @@ $appHome = if ($env:HERDR_APP_HOME) { $env:HERDR_APP_HOME } else { Join-Path $HO
 $source = Split-Path $PSScriptRoot
 $layoutPath = Join-Path $appHome 'layouts/Herdr-DIY.json'
 $layout = Get-Content -LiteralPath $layoutPath -Raw | ConvertFrom-Json -AsHashtable -Depth 100
+if ($layout.toast -and $layout.toast -notin @('toast', 'better-sidebar')) {
+    throw 'A custom notification renderer is already configured.'
+}
+$layout.toast = 'better-sidebar'
 $work = $layout.children | Where-Object id -eq 'work'
 $body = $work.children | Where-Object id -eq 'work-body'
 $terminal = $body.children | Where-Object id -eq 'main'
@@ -55,7 +59,7 @@ foreach ($mod in @('sheet-side', 'sheet-tabs')) {
     }
 }
 $brand.content = [ordered]@{ mod = 'sheet-side'; props = [ordered]@{ part = 'top' } }
-$tabs.content.mod = 'sheet-tabs'
+$tabs.content = [ordered]@{ mod = 'better-sidebar'; props = [ordered]@{ view = 'tabs' } }
 $tabs.size.px = 46
 if (!($body.children | Where-Object id -eq 'sheet-left-margin')) {
     $margin = [ordered]@{
@@ -106,14 +110,22 @@ $existing = @(
     'mods/better-changes/views/sidebar.js'
 )
 $helpers = @(
+    'mods/better-sidebar/views/toast.js'
     'mods/better-sidebar/views/messages.js'
     'mods/better-sidebar/transport.js'
     'mods/better-sidebar/agent_history.py'
+    'mods/better-sidebar/views/prompts.js'
     'mods/better-sidebar/views/needs.js'
     'mods/better-sidebar/views/pane.js'
+    'mods/better-sidebar/views/peek.js'
+    'mods/better-sidebar/views/sidebar.js'
+    'mods/better-sidebar/views/tabs.js'
+    'mods/better-sidebar/views/a2a.js'
+    'mods/better-sidebar/views/file-preview.js'
     'mods/better-sidebar/defaults.js'
     'mods/better-sidebar/icons/arrow-down-a-z.svg'
     'mods/better-sidebar/icons/grip-vertical.svg'
+    'mods/better-sidebar/icons/messages.svg'
     'mods/files-icons-markdown/repo-status.js'
     'mods/better-changes/repo-status.js'
 )
@@ -147,7 +159,12 @@ foreach ($file in @('layouts/Herdr-DIY.json') + $existing + $helpers + @($metada
 }
 try {
     foreach ($file in $helpers + $existing) {
-        Copy-Item -LiteralPath (Join-Path $source $file) -Destination (Join-Path $appHome $file)
+        $target = Join-Path $appHome $file
+        $folder = Split-Path $target
+        if (!(Test-Path -LiteralPath $folder)) {
+            New-Item -ItemType Directory -Path $folder -Force | Out-Null
+        }
+        Copy-Item -LiteralPath (Join-Path $source $file) -Destination $target
     }
     foreach ($file in $metadata.Keys) {
         $metadata[$file] | ConvertTo-Json -Depth 100 | Set-Content -LiteralPath (Join-Path $appHome $file) -Encoding utf8

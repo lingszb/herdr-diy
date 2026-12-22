@@ -9,13 +9,18 @@ import { Footer } from "./views/footer.js";
 import { PanelToggle } from "./views/panel-toggle.js";
 import { Messages } from "./views/messages.js";
 import { Needs } from "./views/needs.js";
+import { Toast } from "./views/toast.js";
 import { Pane } from "./views/pane.js";
+import { Tabs } from "./views/tabs.js";
+import { FilePreview } from "./views/file-preview.js";
+import { Peek } from "./views/peek.js";
 
-const PARTS = { messages: Messages, needs: Needs, pane: Pane, lists: Lists, agents: Agents, footer: Footer, "panel-toggle": PanelToggle };
+const PARTS = { messages: Messages, needs: Needs, pane: Pane, peek: Peek, tabs: Tabs, "file-preview": FilePreview, lists: Lists, agents: Agents, footer: Footer, "panel-toggle": PanelToggle };
 
 export default class BetterSidebar extends View {
   init(given, cx) {
-    const Part = PARTS[props()?.view] ?? Spaces;
+    const p = props() ?? given ?? {};
+    const Part = p.overlay && !p.view ? Toast : PARTS[p.view] ?? Spaces;
     this.part = new Part();
     this.part.init(given, cx);
   }

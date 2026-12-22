@@ -1,5 +1,6 @@
 {
   "id": "root",
+  "toast": "better-sidebar",
   "cloned_from": {
     "name": "main-better-sidebar",
     "version": "0.1.15"
@@ -85,7 +86,10 @@
           "id": "tabs",
           "type": "block",
           "content": {
-            "mod": "sheet-tabs"
+            "mod": "better-sidebar",
+            "props": {
+              "view": "tabs"
+            }
           },
           "size": {
             "px": 46

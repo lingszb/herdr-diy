@@ -9,6 +9,7 @@ import {
   panes,
   focused,
   spaces,
+  openOverlay,
   run,
   theme,
   shared,
@@ -22,7 +23,8 @@ import {
 import { findNode } from "./find-node.js";
 import { loadSettings } from "../settings.js";
 import { DEFAULT_SETTINGS } from "../defaults.js";
-import { questionCard } from "./needs.js";
+import { watchQuestions } from "./needs.js";
+import { watchA2A } from "./a2a.js";
 import { TEXT, Icon, IconButton, GroupHeader, Menu, MenuLabel, MenuOption } from "./ui.js";
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
@@ -55,18 +57,31 @@ function lead(tab, all) {
   return mine.find((p) => p.program?.agent) ?? mine.find((p) => p.focused) ?? mine[0];
 }
 
-function title(tab, l) {
+function usableTitle(candidate, a) {
+  const raw = (candidate ?? "").trim();
+  const live = clean(raw);
+  const generic = [a?.program?.name, a?.program?.key, a?.address, a?.terminal].some(
+    (s) => s && live.toLowerCase() === s.toLowerCase(),
+  );
+  if (generic || !live || /^(?:[~\\/]|[A-Za-z]:[\\/]|[^\s@]+@[^\s@]+(?::|$))/.test(raw)) return null;
+  return live;
+}
+
+function title(tab, l, reportTitle = null) {
   const prog = l?.program?.name;
-  const live = clean(l?.title);
+  const preferred = usableTitle(reportTitle, l);
+  const live = preferred ?? clean(l?.title);
   // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
-  const path = /^[~/]|^[A-Za-z]:\\/.test((l?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const path =
+    !preferred && /^[~/]|^[A-Za-z]:\\/.test((l?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
   const telling =
-    live &&
-    live !== (l?.terminal ?? l?.address) &&
-    live !== prog &&
-    !path &&
-    !live.includes("@") &&
-    live.toLowerCase() !== l?.program?.key;
+    Boolean(preferred) ||
+    (live &&
+      live !== (l?.terminal ?? l?.address) &&
+      live !== prog &&
+      !path &&
+      !live.includes("@") &&
+      live.toLowerCase() !== l?.program?.key);
   // A tab nobody named takes the agent's own title, as Herdr's tab bar does.
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
@@ -140,14 +155,21 @@ function icon(p, size, color) {
 }
 
 // What a row calls an agent: its tab's title, or failing that its own.
-function agentLabel(paneByTab = new Map(), tabCounts = new Map(), tabById = null) {
+function agentLabel(
+  paneByTab = new Map(),
+  tabCounts = new Map(),
+  tabById = null,
+  reportTitles = new Map(),
+) {
   const map = tabById ?? new Map(spaces().flatMap((s) => s.tabs).map((tab) => [tab.id, tab]));
   return (a) => {
+    const reportTitle = reportTitles.get(a.address) ?? a.report?.title ?? null;
     const tab = map.get(a.tab);
-    if (!tab) return a.tab_name || a.program?.name || a.title || "";
+    if (!tab) return a.tab_name || a.program?.name || usableTitle(reportTitle, a) || a.title || "";
     const pane = paneByTab.get(tab.id);
     const many = tabCounts.get(tab.id) > 1;
-    return title(many ? { ...tab, named: false } : tab, many ? a : pane);
+    const useReport = many || !pane?.terminal || pane.terminal === a.address ? reportTitle : null;
+    return title(many ? { ...tab, named: false } : tab, many ? a : pane, useReport);
   };
 }
 
@@ -187,7 +209,8 @@ export class Agents {
     this.migratingPins = new Set();
     this.nameBy = DEFAULT_SETTINGS.agent_name;
     if (checking()) return;
-    cx.timer.every(1000, cx => { if (this.waiting && window()?.visible !== false) cx.notify(); });
+    watchQuestions(cx);
+    watchA2A(cx);
     cx.timer.every(30000, (cx) => cx.notify());
     // The spaces view reports problems with the settings; this one only needs the name.
     cx.spawn(async (cx) => {
@@ -285,7 +308,20 @@ export class Agents {
   }
 
   peek(addr) {
-    run("terminal.peek", { terminal: addr });
+    openOverlay({
+      kind: "window",
+      key: "peek-" + addr,
+      at: { x: 12, y: 58 },
+      width: 0.56,
+      height: 0.7,
+      layout: {
+        type: "column",
+        children: [
+          { type: "block", size: { px: 34 }, content: { mod: "better-sidebar", props: { view: "peek", terminal: addr } } },
+          { type: "block", content: { terminal: addr } },
+        ],
+      },
+    });
   }
 
   // Live sub-agents grouped by parent address so tree() builds in one pass.
@@ -447,7 +483,6 @@ export class Agents {
     const all = terminals();
     const now = Date.now();
     const unordered = agents();
-    this.waiting = unordered.some(a => a.status === "blocked");
     this.listed = new Map(unordered.map((a) => [a.address, a.status]));
     this.track(unordered, now);
     this.migratePins(all);
@@ -482,9 +517,15 @@ export class Agents {
       const p = lead(tab, panesByTab.get(id) ?? []);
       if (p) paneByTab.set(id, p);
     }
+    const reportTitles = new Map();
+    for (const t of all) {
+      if (t?.address && typeof t?.report?.title === "string" && t.report.title.trim()) {
+        reportTitles.set(t.address, t.report.title);
+      }
+    }
     const tabCounts = new Map();
     for (const a of shown) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
-    const label = agentLabel(paneByTab, tabCounts, tabById);
+    const label = agentLabel(paneByTab, tabCounts, tabById, reportTitles);
     const groupOf = grouping(sort.id, label);
     const rest = groupOf ? gatherGroups(unpinned, groupOf, sort.id) : unpinned;
     const list = [...pinned, ...rest];
@@ -496,9 +537,9 @@ export class Agents {
       sp,
       allPanes,
       panesByTab,
+      reportTitles,
       childrenByParent,
       model: shown,
-      blocked: new Map(unordered.filter(a => a.status === "blocked").map(a => [a.address, a])),
       now,
       byPriority,
       collapsed: narrow(),
@@ -557,16 +598,6 @@ export class Agents {
       .items_center()
       .justify_between()
       .child(div().text_size(TEXT.label).font_medium().text_color(t.dim).child("Agents"))
-      .child(div().id("open-messages").rounded(5).px(6).py(3).cursor_pointer()
-        .text_size(12).text_color(t.accent).hover(s => s.bg(t.hover)).accessibility_label("Open agent messages")
-        .on_click(() => {
-          const root = layout();
-          const active = findNode(root, "panel-body")?.active;
-          if (active !== "messages" && active !== "needs")
-            setShared("better-sidebar.messages.previous", findNode(root, "panel")?.hidden ? null : active ?? null);
-          run("layout.select", { stack: "panel-body", child: "messages" });
-          run("layout.show", { id: "panel" });
-        }).child("Messages"))
       .child(this.renderSortMenu(sort));
   }
 
@@ -650,12 +681,9 @@ export class Agents {
     const subs = this.tree(view.all, a.address, [], view.childrenByParent);
     const row = this.agentRow(a, subs, view, t);
     const rows = [row];
-    if (a.status === "blocked") rows.push(questionCard(a, t));
     if (!this.helpersFolded(a.address)) {
       for (const s of subs) {
         rows.push(this.subRow(t, s, view.shown, view.byPriority));
-        const child = view.blocked.get(s.t.address);
-        if (child && !child.pinned) rows.push(questionCard(child, t));
       }
     }
     return rows;
@@ -789,25 +817,19 @@ export class Agents {
   }
 
   // What a row is called: its tab's title, as Herdr's tab bar shows it, or with
-  // `agent_name: "title"` the terminal's live title, what the agent says it's doing.
-  // Either falls back to the other. The icon says which agent it is.
-  rowName(a, label) {
+  // `agent_name: "title"` the agent's OSC 7501 report title, falling back to the
+  // terminal's live title, then its tab's name. Either falls back to the other.
+  rowName(a, label, reportTitle = null) {
     const tab = a.tab_name || label;
     if (this.nameBy !== "title") return tab;
-    const live = clean(a.title);
-    const raw = (a.title ?? "").trim();
-    const generic = [a.program?.name, a.program?.key, a.address].some(
-      (s) => s && live.toLowerCase() === s.toLowerCase(),
-    );
-    if (generic || !live || /^(?:[~\\/]|[A-Za-z]:[\\/]|[^\s@]+@[^\s@]+(?::|$))/.test(raw)) return tab;
-    return live;
+    return usableTitle(reportTitle ?? a.report?.title, a) ?? usableTitle(a.title, a) ?? tab;
   }
 
   // The row's name, then quietly its space; nested under its space's row, its program.
   agentName(a, view, t) {
     const label = view.label(a);
     const namesSpace = !view.nested;
-    const name = this.rowName(a, label);
+    const name = this.rowName(a, label, view.reportTitles?.get(a.address));
     const prog = a.program?.name;
     const idle = a.status === "idle" && !a.focused;
     return h_flex()

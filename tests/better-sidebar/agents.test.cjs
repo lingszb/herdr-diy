@@ -92,7 +92,7 @@ function read(file) {
 
 function load(h, file, name) {
   if (!h.kitLoaded) {
-    vm.runInContext(read("settings.js") + read("defaults.js") + read("views/find-node.js") + read("views/ui.js") + read("views/needs.js"), h.context);
+    vm.runInContext(read("settings.js") + read("defaults.js") + read("views/find-node.js") + read("views/ui.js") + read("views/prompts.js") + read("views/needs.js") + read("views/a2a.js"), h.context);
     h.kitLoaded = true;
   }
   const source = read(file);
@@ -177,6 +177,34 @@ test("agent rows prefer their own live title and fall back to tab and program na
   assert.match(name(mod.render(cx), claude), /Updated Claude session/);
 });
 
+test("agent rows prefer OSC 7501 report.title over a polluted terminal title", () => {
+  const { h, mod } = agents("grouped");
+  mod.nameBy = "title";
+  const agy = h.live.agents[0];
+  Object.assign(agy, {
+    tab_name: "2",
+    title: "管理员:chrome-devtools-mcp",
+    program: { name: "Antigravity", key: "antigravity" },
+  });
+  h.live.terminals = [
+    {
+      address: agy.address,
+      state: "live",
+      report: { app: "antigravity", state: "working", title: "AGY And Herdr Compatibility Issues" },
+    },
+  ];
+  const tree = mod.render(cx);
+  const text = strings(find(tree, `ag-${agy.address}`));
+  assert.match(text, /AGY And Herdr Compatibility Issues/);
+  assert.doesNotMatch(text, /chrome-devtools-mcp/);
+
+  // Unnamed tab label also prefers report.title when tab_name is empty.
+  agy.tab_name = "";
+  h.live.spaces[0].tabs[0] = { id: agy.tab, name: "2", named: false };
+  mod.nameBy = "tab";
+  assert.equal(mod.readView().label(agy), "AGY And Herdr Compatibility Issues");
+});
+
 test("name prefixes are ticket-like, in either case when numbered", () => {
   const h = harness("agents");
   load(h, "views/agents.js", "Agents");
@@ -199,7 +227,6 @@ test("group by main space gathers worktrees under their main space", () => {
   assert.deepEqual(list, [
     "repo-repo1",
     "ag-t1",
-    "needs-t1",
     "ag-t2",
     "ag-t5",
     "ag-t6",
@@ -231,7 +258,6 @@ test("group by prefix reads the space and tab names, with the rest last", () => 
     "ag-t5",
     "prefix-none",
     "ag-t1",
-    "needs-t1",
     "ag-t4",
   ]);
   assert.deepEqual([...h.order], ["t6", "t3", "t2", "t5", "t1", "t4"]);
@@ -288,7 +314,63 @@ test("a kept sub-agent focuses its pane, while a parked one peeks", () => {
   mod.listed = new Map();
   row = mod.subRow(h.context.theme(), { t: h.live.terminals[1], lines: [] }, null, false);
   row.handlers.click();
-  assert.equal(h.commands.at(-1).name, "terminal.peek");
+  assert.equal(h.overlays.at(-1).layout.children[0].content.mod, "better-sidebar");
+  assert.equal(h.overlays.at(-1).layout.children[0].content.props.view, "peek");
+  assert.equal(h.overlays.at(-1).layout.children[0].content.props.terminal, "kid");
+});
+
+test("peek header shows and copies the sub-agent terminal ID badge before its name", () => {
+  for (const address of ["t96", "server/t4a"]) {
+    const { h, mod } = agents("grouped");
+    h.live.terminals = [
+      { address: "t1", state: "live", name: "parent" },
+      { address, parent: "t1", state: "live", name: "a2a-review", status: "done", program: { name: "Claude Code" } },
+    ];
+    const tree = mod.render(cx);
+    assert.ok(!find(find(tree, `sub-${address}`), `terminal-${address}`), "sidebar subRow stays compact without badge");
+    h.context.props = () => ({ view: "peek", terminal: address, overlay: "peek-ov" });
+    const peek = load(h, "views/peek.js", "Peek");
+    const header = peek.render();
+    const badge = find(header, `terminal-${address}`);
+    assert.ok(badge);
+    assert.equal(strings(badge).trim(), address.split("/").pop());
+    const nameIndex = header.nodes.findIndex((n) => strings(n).includes("a2a-review"));
+    const badgeIndex = header.nodes.indexOf(badge);
+    assert.ok(badgeIndex >= 0 && badgeIndex < nameIndex, "badge sits before the sub-agent name in peek header");
+    const events = [];
+    badge.handlers.click({}, {
+      stop_propagation: () => events.push("stop"),
+      write_to_clipboard: (text) => events.push(text),
+    });
+    assert.deepEqual(events, ["stop", address]);
+  }
+});
+
+test("peek marks a done sub-agent dot locally seen as hollow ring and resets on a new turn", () => {
+  const { h } = agents("grouped");
+  const term = {
+    address: "t96",
+    parent: "t1",
+    state: "live",
+    name: "a2a-review",
+    status: "done",
+    turn: 1,
+    status_ms: 1000,
+    program: { name: "Claude Code" },
+  };
+  h.live.terminals = [term];
+  h.context.props = () => ({ view: "peek", terminal: "t96", overlay: "peek-ov" });
+  const peek = load(h, "views/peek.js", "Peek");
+  peek.init();
+  assert.ok(h.stored["peek.seen"], "opening a done peek records local seen stamp");
+  const header = peek.render();
+  assert.match(strings(header.nodes[0]), /○/, "done blue dot becomes hollow ring once opened");
+  assert.doesNotMatch(strings(header.nodes[0]), /●/);
+  assert.match(strings(header), /finished/, "label still shows finished");
+  // Simulate a new completed turn: isSeenDone returns false until markSeen runs on the new stamp.
+  term.turn = 2;
+  term.status_ms = 2000;
+  assert.equal(peek.isSeenDone("t96", term, "done"), false);
 });
 
 test("without parents published, main space grouping falls back to each space", () => {
@@ -564,8 +646,16 @@ function waitingMenu(app = "codex") {
   };
   h.live.root = { id: "root", children: [{ id: "panel", children: [{ id: "panel-body", active: "changes" }] }] };
   const detail = vm.runInContext("new Needs()", h.context);
+  const toast = load(h, "views/toast.js", "Toast");
+  h.context.props = () => ({ overlay: "fixture", title: "Codex needs you", action: { name: "agent.focus", args: { terminal: a.address } } });
+  toast.init();
   return { a, h, mod, detail, ctx, lines, warnings, footer, queued,
-    button(id) { return find(mod.render(cx), id); },
+    toast,
+    button(id) { return find(toast.render(ctx), id); },
+    choice(i) {
+      find(toast.render(ctx), "details-t1").handlers.click({}, ctx);
+      return find(detail.render(), "choice-" + i);
+    },
     tick() { queued.shift()(ctx); },
     keys() { return h.commands.filter(c => c.name === "terminal.send_key").map(c => c.args.keys); },
   };
@@ -574,12 +664,12 @@ function waitingMenu(app = "codex") {
 test("Needs you sends only to the blocked agent and checks focus before Enter", () => {
   for (const app of ["codex", "claude-code"]) {
     const m = waitingMenu(app);
-    const no = m.button("answer-t1-1");
+    const no = m.choice(1);
     assert.ok(no);
     no.handlers.click({}, m.ctx);
     no.handlers.click({}, m.ctx);
     assert.deepEqual(m.keys(), ["down"]);
-    assert.equal(m.h.commands[0].args.terminal, "t1");
+    assert.equal(m.h.commands.find(c => c.name === "terminal.send_key").args.terminal, "t1");
     m.tick();
     assert.deepEqual(m.keys(), ["down"]);
     m.lines[1] = "1. Yes";
@@ -589,7 +679,7 @@ test("Needs you sends only to the blocked agent and checks focus before Enter", 
     m.a.status = "working";
     m.tick();
     assert.equal(m.warnings.length, 0);
-    assert.ok(!m.button("needs-t1"));
+    assert.ok(!find(m.mod.render(cx), "needs-t1"));
   }
 });
 
@@ -598,33 +688,33 @@ test("Needs you refuses stale answers on any session, menu, or cursor change", (
     m => m.lines[0] = "Delete files?", m => m.lines[2] = "2. Other",
     m => m.lines[1] = "1. Yes", m => m.h.context.terminalRows = () => null]) {
     const m = waitingMenu();
-    const yes = m.button("answer-t1-0");
+    const yes = m.choice(0);
     change(m);
     yes.handlers.click({}, m.ctx);
     assert.deepEqual(m.keys(), []);
     assert.equal(m.warnings.length, 1);
   }
   const m = waitingMenu();
-  m.button("answer-t1-1").handlers.click({}, m.ctx);
+  m.choice(1).handlers.click({}, m.ctx);
   m.lines[0] = "A different request?";
   m.tick();
   assert.deepEqual(m.keys(), ["down"]);
 });
 
-test("Needs you displays full commands in Details, routes lasting consent to the pane and restores Changes", () => {
+test("Needs you displays full commands in Details, routes lasting consent to the live terminal and restores Changes", () => {
   const m = waitingMenu();
   m.lines.splice(0, 4, "Would you like to run the following command?", "Reason: verify tests", "$ npm test",
     "› 1. Yes, proceed (y)", "2. Yes, and don't ask again for commands that start with npm", "3. No (esc)", m.footer);
-  const summary = m.button("needs-t1");
-  assert.match(strings(summary), /npm test/);
-  assert.ok(!find(summary, "answer-t1-0"));
+  const summary = m.toast.render(cx);
+  assert.ok(!find(m.mod.render(cx), "needs-t1"));
+  assert.match(strings(summary), /Codex needs you/);
   find(summary, "details-t1").handlers.click({}, m.ctx);
   assert.equal(m.h.commands[0].args.child, "needs");
   const full = m.detail.render();
   assert.match(strings(full), /Reason: verify tests/);
   assert.doesNotMatch(JSON.stringify(m.h.live.shared), /npm test/);
   find(full, "choice-1").handlers.click({}, m.ctx);
-  assert.equal(m.h.commands.at(-1).name, "pane.focus");
+  assert.equal(m.h.overlays.at(-1).layout.children[1].content.terminal, "t1");
   assert.deepEqual(m.keys(), []);
   find(full, "choice-0").handlers.click({}, m.ctx);
   assert.deepEqual(m.keys(), ["enter"]);
@@ -643,7 +733,7 @@ test("Claude command context and unrecognized screens fail closed", () => {
   m.lines.shift();
   assert.ok(!find(m.detail.render(), "choice-0"));
   m.lines.push("new output");
-  assert.match(strings(m.detail.render()), /Preview only/);
+  assert.ok(find(m.detail.render(), "key-down"));
   m.h.context.terminalRows = () => null;
   assert.ok(find(m.detail.render(), "needs-pane"));
   assert.deepEqual(m.keys(), []);
@@ -651,15 +741,16 @@ test("Claude command context and unrecognized screens fail closed", () => {
 
 test("no answer when the cursor never moves or a numbered menu is incomplete", () => {
   const m = waitingMenu();
-  m.button("answer-t1-1").handlers.click({}, m.ctx);
+  m.choice(1).handlers.click({}, m.ctx);
   for (let i = 0; i < 6; i++) m.tick();
   assert.deepEqual(m.keys(), ["down"]);
   assert.equal(m.warnings.length, 1);
   m.lines[2] = "3. No";
-  assert.ok(!m.button("answer-t1-0"));
+  assert.ok(!m.choice(0));
   m.lines[2] = "2. No";
   m.a.app = "other";
-  assert.ok(!m.button("answer-t1-0"));
+  m.toast.init();
+  assert.ok(m.choice(0));
 });
 
 test("short Codex command offers one-time answers and Back restores a hidden panel", () => {
@@ -667,21 +758,154 @@ test("short Codex command offers one-time answers and Back restores a hidden pan
   m.h.live.root.children[0].hidden = true;
   m.lines.splice(0, 4, "Would you like to run the following command?", "$ npm test",
     "› 1. Yes, proceed (y)", "2. Yes, and don't ask again", "3. No (esc)", m.footer);
-  assert.ok(m.button("answer-t1-0"));
-  assert.ok(!m.button("answer-t1-1"));
-  assert.ok(m.button("answer-t1-2"));
+  assert.ok(m.choice(0));
+  assert.match(strings(m.choice(1)), /↗/);
+  assert.ok(m.choice(2));
   m.button("details-t1").handlers.click({}, m.ctx);
   find(m.detail.render(), "needs-close").handlers.click({}, m.ctx);
   assert.equal(m.h.commands.at(-1).name, "layout.hide");
   m.lines[1] = "$ npm test…";
-  assert.ok(!m.button("answer-t1-0"));
+  assert.ok(!m.choice(0));
 });
 
-test("Messages opens the right stack and remembers the previous panel without focusing a pane", () => {
-  const { h, mod } = agents("priority");
-  h.live.root = { id: "root", children: [{ id: "panel", children: [{ id: "panel-body", active: "changes" }] }] };
-  find(mod.render(cx), "open-messages").handlers.click({}, cx);
-  assert.equal(h.live.shared["better-sidebar.messages.previous"], "changes");
-  assert.deepEqual(h.commands.map(c => c.name), ["layout.select", "layout.show"]);
-  assert.equal(h.commands[0].args.child, "messages");
+test("Agents heading keeps no duplicate Messages shortcut after the tab row owns it", () => {
+  const { mod } = agents("priority");
+  const tree = mod.render(cx);
+  assert.equal(find(tree, "open-messages"), undefined);
+  assert.match(strings(tree), /^Agents\b/);
+});
+
+test("right-corner toast keeps the main action, Details only opens the matching request", () => {
+  const m = waitingMenu();
+  const root = m.toast.render(cx);
+  assert.ok(!find(m.mod.render(cx), "details-t1"));
+  root.handlers.click();
+  assert.equal(m.h.commands.at(-1).name, "agent.focus");
+  m.h.commands.length = 0;
+  let stopped = false;
+  find(root, "details-t1").handlers.click({}, { ...m.ctx, stop_propagation() { stopped = true; } });
+  assert.ok(stopped);
+  assert.deepEqual(m.h.commands.map(c => c.name), ["layout.select", "layout.show"]);
+  m.h.context.props = () => ({ title: "Build complete", overlay: "done" });
+  m.toast.init();
+  assert.ok(!find(m.toast.render(cx), "details-t1"));
+});
+
+test("manual terminal controls recheck the frame and require a second Enter click", () => {
+  const m = waitingMenu();
+  m.lines.splice(0, 4, "Choose a setting:", "› Test", "  Build");
+  m.button("details-t1").handlers.click({}, m.ctx);
+  const click = key => find(m.detail.render(), "key-" + key).handlers.click({}, m.ctx);
+  click("down");
+  click("enter");
+  assert.deepEqual(m.keys(), ["down"]);
+  m.lines[0] = "Choose a different setting:";
+  click("enter");
+  assert.deepEqual(m.keys(), ["down"]);
+  click("enter");
+  assert.deepEqual(m.keys(), ["down", "enter"]);
+});
+
+test("working Codex question uses its explicit shortcut, no automatic Enter", () => {
+  const m = waitingMenu();
+  m.a.status = "working";
+  m.lines.splice(0, 4, "? Which branch?", "• main", "• dev", "? 1 question", "shift+← to answer");
+  m.toast.init();
+  m.button("details-t1").handlers.click({}, m.ctx);
+  const control = find(m.detail.render(), "needs-answer");
+  control.handlers.click({}, m.ctx);
+  assert.deepEqual(m.keys(), ["shift-left"]);
+  m.lines.pop();
+  control.handlers.click({}, m.ctx);
+  assert.deepEqual(m.keys(), ["shift-left"]);
+});
+
+test("foreground and background alerts are deduplicated, including working Codex asks", async () => {
+  const m = waitingMenu();
+  let poll;
+  const pending = [];
+  const ctx = { timer: { every(_, fn) { poll = fn; } }, spawn(fn) { pending.push(fn()); } };
+  m.h.context.watchQuestions(ctx);
+  const check = async () => { poll(ctx); await Promise.all(pending.splice(0)); };
+  await check();
+  assert.equal(m.warnings.length, 0, "existing toast already displayed");
+  m.a.focused = true;
+  m.a.seq++;
+  await check();
+  await check();
+  assert.equal(m.warnings.length, 1);
+  m.a.status = "working";
+  m.a.focused = false;
+  m.lines.push("? 1 question", "shift+← to answer");
+  await check();
+  m.a.seq++;
+  await check();
+  assert.equal(m.warnings.length, 2);
+  assert.equal(m.warnings.at(-1).action.args.terminal, "t1");
+  m.lines.pop();
+  await check();
+  m.lines.push("shift+← to answer");
+  await check();
+  assert.equal(m.warnings.length, 3);
+  assert.deepEqual(m.keys(), []);
+});
+
+test("arbitrary agents use numbered and arrow menus with independently verified cursor movement", () => {
+  for (const [first, second] of [["1. Small", "2. Large"], ["Small", "Large"]]) {
+    const m = waitingMenu("generic-cli");
+    m.lines.splice(0, 4, "Choose a size:", "> " + first, second, "↑/↓ to navigate · Enter to select");
+    m.choice(1).handlers.click({}, m.ctx);
+    assert.deepEqual(m.keys(), ["down"]);
+    m.lines[1] = first;
+    m.lines[2] = "> " + second;
+    m.tick();
+    assert.deepEqual(m.keys(), ["down", "enter"]);
+  }
+});
+
+test("multi select toggles one checkbox without submitting and validates state before submit", () => {
+  const m = waitingMenu("other");
+  m.lines.splice(0, 4, "Features:", "❯ [ ] UI", "[x] Tests", "Space to toggle, Enter to confirm");
+  m.choice(0).handlers.click({}, m.ctx);
+  assert.deepEqual(m.keys(), ["space"]);
+  delete m.h.live.shared["better-sidebar.reply"];
+  const stale = find(m.detail.render(), "needs-submit");
+  m.lines[1] = "❯ [x] UI";
+  stale.handlers.click({}, m.ctx);
+  assert.deepEqual(m.keys(), ["space"]);
+  find(m.detail.render(), "needs-submit").handlers.click({}, m.ctx);
+  assert.deepEqual(m.keys(), ["space", "enter"]);
+});
+
+test("Y/N sends a single literal key and ignores ordinary output, secrets and working prompts", () => {
+  const m = waitingMenu("unknown");
+  m.lines.splice(0, 4, "Continue? [y/N]");
+  m.choice(1).handlers.click({}, m.ctx);
+  assert.deepEqual(m.keys(), ["n"]);
+  const parse = m.h.context.parsePrompt;
+  for (const line of ["Continue? [y/y]", "Enter password:", "Please enter API token:", "Continue? [y/N] output"])
+    assert.equal(parse([line], "blocked").kind, "manual");
+  assert.equal(parse(["Continue? [y/N]"], "working").kind, "manual");
+  assert.equal(parse(["Select:", "1. Item", "2. Another"], "blocked").kind, "manual");
+  assert.equal(parse(["? 2 questions", "shift+tab to answer"], "working").shortcut, "shift-tab");
+});
+
+test("typed answers require the original target and exact echo before Enter", () => {
+  for (const changed of [true, false]) {
+    const m = waitingMenu("generic-cli");
+    m.lines.splice(0, 4, "Please enter project name:");
+    m.button("details-t1").handlers.click({}, m.ctx);
+    const q = m.h.context.readQuestion(m.a);
+    assert.equal(q.kind, "text");
+    m.detail.input = { value: () => "ab", set_value() {} };
+    m.detail.reply(m.a, q, m.ctx);
+    assert.deepEqual(m.keys(), ["a", "b"]);
+    m.lines[0] += " a";
+    m.tick();
+    assert.deepEqual(m.keys(), ["a", "b"]);
+    m.lines[0] += "b";
+    if (changed) m.a.seq++;
+    m.tick();
+    assert.deepEqual(m.keys(), changed ? ["a", "b"] : ["a", "b", "enter"]);
+  }
 });
