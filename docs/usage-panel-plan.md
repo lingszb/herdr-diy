@@ -26,22 +26,30 @@
 
 ## 阶段划分
 
-### Phase 1 — 只读数据采集器与测试（当前阶段）
+### Phase 1 — 只读数据采集器与测试（已实现）
 - 交付：`mods/better-sidebar/usage_stats.py` + `tests/usage_stats_test.py`
 - 要点：
-  - CLI：`python -I -B -X utf8 mods/better-sidebar/usage_stats.py --window today|7d|30d|all [--db <path>] [--fingerprint <prev>]`
+  - CLI：`python -I -B -X utf8 mods/better-sidebar/usage_stats.py --window today|7d|14d|30d|all|custom [--start YYYY-MM-DD] [--end YYYY-MM-DD] [--app <type>]... [--db <path>] [--fingerprint <prev>]`
   - 缓存指纹包含 `.db` 与 `.db-wal` 的 `(size, mtime_ns)`；匹配时返回 `{ "unchanged": true, "fingerprint": "..." }` 跳过 SQL 聚合。
   - `PRAGMA table_info(...)` 校验必要列与 `user_version`；库缺失、锁超时、损坏或 schema 变更时返回结构化降级 JSON（`status: "unavailable" | "degraded"`），绝不抛出未捕获异常或泄露原始路径以外的敏感信息。
-  - 自动拼接 `usage_daily_rollups` 与 `proxy_request_logs`（按日期边界去重，避免重叠日双算）。
+  - 自动拼接 `usage_daily_rollups` 与 `proxy_request_logs`（按日期、应用、供应商、模型及两表共有的 request_model、pricing_model 去重。同日混合来源标为 mixed）。
   - 合成 SQLite 测试覆盖：WAL 未 checkpoint 读取、语义 0/1/2 归一化、无重叠窗口拼接、指纹命中、缺失库/坏库/缺列降级、邮箱脱敏。
 
-### Phase 2 — Herdr-DIY `Usage` 右侧面板视图（下一阶段）
+### Phase 2 — Herdr-DIY `Usage` 右侧面板视图（已实现）
 - 交付：`mods/better-sidebar/views/usage.js`、注册 `main.js`、布局 `layouts/Herdr-DIY.json`、`scripts/sync-herdr-019.ps1`、入口按钮与单测。
 - 要点：
-  - 时间窗切换（Today / 7d / 30d / All），顶部 KPI（归一化 Token、缓存命中率、折算成本 + 口径标注、请求数/非 200 占比）。
+  - 时间窗切换（Today / 7d / 14d / 30d / All / Custom），顶部 KPI（归一化 Token、缓存命中率、折算成本 + 口径标注、请求数/非 200 占比）。
   - 按 `app_type` / Top `model` 分布、按日趋势条、可选 `provider_health`（仅在限额非空时显示预算条）。
-  - 仅在 `window()?.active && !panel?.hidden && panel-body.active === "usage"` 时每 30–60 秒轮询。
+  - 仅在 `window()?.active && !panel?.hidden && panel-body.active === "usage"` 时轮询，默认 30 秒，可选 5、10、30、60 秒或手动刷新。
 
 ### Phase 3 — 独立测试实例验收与二期规划
 - 独立 `HERDR_APP_HOME` 验证交互、切换、降级态、无报错（不碰日常窗口）。
 - 评估二期：`session_id` 反查项目路径与 pane 关联；实时额度/余额（需外部官方接口，不属 `cc-switch.db` 范围）。
+
+## 2026-12-22 分支验收记录
+
+- 基准为 Herdr App 0.1.21。独立 Windows 桌面与全新 HERDR_APP_HOME 内使用同步脚本，采集器测试副本指向合成 SQLite。实际窗口验证 Claude Code 和 Codex 连续多选、空供应商渲染、Back 恢复 Files、Changes 和隐藏状态。Messages 交叉切换和数据库异常恢复仅用自动化测试覆盖。
+- 连续勾选等待 180 ms 后读取。已有查询时只补读最终选择，忽略旧结果及同条件的重复轮询。无有效统计时重试不复用指纹。供应商和预算按应用与供应商 ID 联合匹配。
+- 单个只读事务内流式读取汇总行和 SQL 分组结果，按汇总键匹配。最近日志最多显示 40 条。内存仍会随汇总键数增长。筛选时保留全应用候选，仍会聚合时间窗内其他应用的数据。
+- 运行 `python -B tests/usage_read_benchmark.py [旧版脚本路径]`。基准为 100 天、10 万条明细、created_at 索引，无历史汇总，计入 Python 启动，每项取三次中位数。同次对照的旧版 / 新版耗时分别为 Today 101.7 / 94.5 ms，7d 单应用 110.6 / 113.1 ms，All 267.0 / 292.8 ms，指纹命中 82.7 / 83.2 ms。单次查询没有稳定加速。未测真实用户库或峰值内存。
+- 143 项 JS、25 项采集器、7 项历史读取测试通过。herdr-app check 通过，仍有 QuickJS reload stranded script tasks 警告。未部署日常实例。

@@ -10,7 +10,7 @@ function element() {
   const proxy = new Proxy(node, {
     get(target, key) {
       if (key in target) return target[key];
-      if (key === "child") return (c) => (target.nodes.push(c), proxy);
+      if (key === "child") return (c) => { assert.ok(c != null, "Herdr rejects null children"); target.nodes.push(c); return proxy; };
       if (key === "children") return (c) => (target.nodes.push(...c), proxy);
       if (key === "when") return (cond, build) => (cond && build(proxy), proxy);
       return (...args) => {
@@ -150,7 +150,8 @@ function harness({ response = okData(), active = "usage", hidden = false, winAct
     checking: () => false,
     exec: async (cmd, args, opts) => {
       state.execCalls.push({ cmd, args, opts });
-      const next = state.responses.length ? state.responses.shift() : response;
+      let next = state.responses.length ? state.responses.shift() : response;
+      if (next && typeof next.then === "function") next = await next;
       if (next instanceof Error) throw next;
       return { code: 0, stdout: JSON.stringify(next) };
     },
@@ -200,14 +201,14 @@ test("provider names are masked and budget bars only appear when limits are non-
   const all = text(tree);
   assert.match(all, /A\*\*\*@Example\.COM \(Work\)/);
   assert.ok(!all.includes("Alice.Smith"), "email local part is masked");
-  assert.ok(find(tree, "usage-budget-p1-daily"), "daily limit shows a budget row");
-  assert.ok(find(tree, "usage-budget-p1-monthly"), "monthly limit shows a budget row");
-  assert.match(text(find(tree, "usage-budget-p1-daily")), /Daily limit \$5\.00 · window spend \$2\.50/);
-  assert.equal(find(tree, "usage-budget-fill-p1-daily").props.w, 60, "2.5 of 5 fills half of 120px");
-  assert.equal(find(tree, "usage-budget-p2"), undefined, "provider p2 has no limits, so no budget block");
-  assert.ok(find(tree, "usage-provider-p2"));
-  assert.match(text(find(tree, "usage-provider-p2")), /Unhealthy · 3 failures/);
-  assert.match(text(find(tree, "usage-provider-p1")), /Healthy/);
+  assert.ok(find(tree, "usage-budget-claude:p1-daily"), "daily limit shows a budget row");
+  assert.ok(find(tree, "usage-budget-claude:p1-monthly"), "monthly limit shows a budget row");
+  assert.match(text(find(tree, "usage-budget-claude:p1-daily")), /Daily limit \$5\.00 · window spend \$2\.50/);
+  assert.equal(find(tree, "usage-budget-fill-claude:p1-daily").props.w, 60, "2.5 of 5 fills half of 120px");
+  assert.equal(find(tree, "usage-budget-codex:p2"), undefined, "provider p2 has no limits, so no budget block");
+  assert.ok(find(tree, "usage-provider-codex:p2"));
+  assert.match(text(find(tree, "usage-provider-codex:p2")), /Unhealthy · 3 failures/);
+  assert.match(text(find(tree, "usage-provider-claude:p1")), /Healthy/);
 });
 
 test("only a daily limit shows only a daily bar; a provider with one null limit hides that bar", async () => {
@@ -219,9 +220,9 @@ test("only a daily limit shows only a daily bar; a provider with one null limit 
   const { mod } = harness({ response: data });
   await flush();
   const tree = mod.render();
-  assert.ok(find(tree, "usage-budget-p3-daily"));
-  assert.equal(find(tree, "usage-budget-p3-monthly"), undefined);
-  assert.match(text(find(tree, "usage-provider-p3")), /Health unknown/);
+  assert.ok(find(tree, "usage-budget-claude:p3-daily"));
+  assert.equal(find(tree, "usage-budget-claude:p3-monthly"), undefined);
+  assert.match(text(find(tree, "usage-provider-claude:p3")), /Health unknown/);
 });
 
 test("window switch requests the new window, clears stale data, and drops outdated responses", async () => {
@@ -267,6 +268,8 @@ test("date dropdown shows presets and supports a custom inclusive range", async 
   find(tree, "usage-window-7d").handlers.click({}, c);
   await flush();
   assert.equal(state.execCalls.length, before, "clicking the active preset does nothing");
+  assert.equal(find(mod.render(), "usage-date-menu"), undefined);
+  find(mod.render(), "usage-date-trigger").handlers.click({}, c);
   state.responses.push(okData({ window: "all", start: null }));
   find(mod.render(), "usage-window-all").handlers.click({}, c);
   await flush();
@@ -509,6 +512,208 @@ test("the Agents heading no longer duplicates the Usage shortcut now that the ta
   assert.equal(find(tree, "open-messages"), undefined);
 });
 
+test("agents dropdown keeps a stable candidate order and lists extra data apps alphabetically", async () => {
+  const metaOrder = ["claude", "claude-desktop", "codex", "gemini", "grokbuild", "openclaw", "mcode", "kimi", "dsh", "qoder", "agy", "copilot", "workbuddy", "codebuddy", "zcode"];
+  const data = okData();
+  data.available_apps = ["zz-extra", "codex", "aa-extra", "claude", "zz-extra", ...metaOrder];
+  data.by_app = [
+    { app_type: "mm-extra", requests: 1 },
+    { app_type: "codex", requests: 4 },
+    { app_type: "aa-extra", requests: 1 },
+  ];
+  const { mod, cx: c } = harness({ response: data });
+  await flush();
+  const optionIds = (menu) => (find(menu, "usage-agent-list")?.nodes ?? [])
+    .map((n) => n.id.slice("usage-agent-option-".length));
+  find(mod.render(), "usage-agent-trigger").handlers.click({}, c);
+  const first = optionIds(find(mod.render(), "usage-agent-menu"));
+  assert.deepEqual(first.slice(0, metaOrder.length), metaOrder, "known apps in APP_META order");
+  assert.deepEqual(first.slice(metaOrder.length), ["aa-extra", "mm-extra", "zz-extra"], "extra apps sorted after known apps");
+  // Toggling a selection must not reshuffle the list.
+  find(mod.render(), "usage-agent-option-zz-extra").handlers.click({}, c);
+  assert.deepEqual(optionIds(find(mod.render(), "usage-agent-menu")), first);
+  await flush();
+  assert.deepEqual(optionIds(find(mod.render(), "usage-agent-menu")), first);
+  // A reversed collector order still yields the same candidate list.
+  const reversed = okData();
+  reversed.available_apps = [...data.available_apps].reverse();
+  reversed.by_app = [...data.by_app].reverse();
+  const other = harness({ response: reversed });
+  await flush();
+  find(other.mod.render(), "usage-agent-trigger").handlers.click({}, c);
+  assert.deepEqual(optionIds(find(other.mod.render(), "usage-agent-menu")), first);
+
+});
+
+test("agentOptions keeps APP_META order then sorts extra apps", () => {
+  const metaOrder = ["claude", "claude-desktop", "codex", "gemini", "grokbuild", "openclaw", "mcode", "kimi", "dsh", "qoder", "agy", "copilot", "workbuddy", "codebuddy", "zcode"];
+  const direct = Array.from(vmContext.agentOptions(
+    { available_apps: ["zz", "b", "a", "claude", ...metaOrder.slice(1)], by_app: [{ app_type: "c" }, { app_type: "codex" }] },
+    ["a"],
+  ));
+  assert.deepEqual(direct.slice(0, metaOrder.length), metaOrder);
+  assert.deepEqual(direct.slice(metaOrder.length), ["a", "b", "c", "zz"]);
+});
+
+test("consecutive agent toggles merge into one trailing refresh and drop stale answers", async () => {
+  const releases = [];
+  const pending = () => new Promise((resolve) => { releases.push(resolve); });
+  const { mod, state, cx: c } = harness();
+  await flush();
+  assert.equal(state.execCalls.length, 1);
+  // Keep the next read in flight, then toggle twice quickly.
+  state.responses.push(pending());
+  find(mod.render(), "usage-agent-trigger").handlers.click({}, c);
+  find(mod.render(), "usage-agent-option-codex").handlers.click({}, c);
+  assert.equal(state.execCalls.length, 2, "first toggle starts a read");
+  find(mod.render(), "usage-agent-option-claude").handlers.click({}, c);
+  assert.equal(state.execCalls.length, 2, "second toggle queues instead of reading again");
+  assert.equal(mod.again, true);
+  // The first answer belongs to the obsolete {codex} selection and must be discarded.
+  state.responses.push({ ...okData(), app_filter: ["claude", "codex"] });
+  releases[0]({ ...okData(), app_filter: ["codex"] });
+  await flush();
+  assert.equal(state.execCalls.length, 3, "exactly one trailing read for the final selection");
+  const args = Array.from(state.execCalls.at(-1).args);
+  assert.deepEqual(args.slice(-4), ["--app", "claude", "--app", "codex"]);
+  assert.ok(!args.includes("--fingerprint"));
+  assert.deepEqual(Array.from(mod.data.app_filter), ["claude", "codex"]);
+  assert.equal(mod.busy, false);
+  assert.equal(mod.again, false);
+});
+
+test("a manual refresh during an in-flight read is dropped, not queued", async () => {
+  const releases = [];
+  const pending = () => new Promise((resolve) => { releases.push(resolve); });
+  const { mod, state, cx: c } = harness();
+  await flush();
+  state.responses.push(pending());
+  mod.setPeriod("30d", c);
+  assert.equal(state.execCalls.length, 2);
+  mod.refresh(c);
+  mod.refresh(c);
+  assert.equal(mod.again, false, "same-filter refresh is not queued");
+  assert.equal(state.execCalls.length, 2);
+  releases[0](okData({ window: "30d", start: "2026-11-23" }));
+  await flush();
+  assert.equal(state.execCalls.length, 2, "no redundant second read");
+  assert.equal(mod.data.window, "30d");
+  assert.ok(!mod.busy);
+});
+
+test("a late response from an obsolete filter never overwrites the current data", async () => {
+  const releases = [];
+  const pending = () => new Promise((resolve) => { releases.push(resolve); });
+  const { mod, state, cx: c } = harness();
+  await flush();
+  // A response for an obsolete selection is discarded even when nothing is queued.
+  state.responses.push(pending());
+  mod.setApps(["claude"], c);           // superseded before it answers
+  state.responses.push(pending());
+  mod.setApps(["codex"], c);            // queued; starts once claude's late answer lands
+  releases[0]({ ...okData(), app_filter: ["claude"] });
+  await flush();
+  assert.equal(state.execCalls.length, 3);
+  assert.deepEqual(Array.from(state.execCalls.at(-1).args.slice(-2)), ["--app", "codex"]);
+  // 7d/codex is in flight; clear back to all agents before it lands.
+  state.responses.push(pending());
+  mod.setApps([], c);                   // queued; supersedes codex
+  releases[1]({ ...okData(), app_filter: ["codex"] });
+  await flush();
+  assert.equal(state.execCalls.length, 4);
+  assert.ok(!Array.from(state.execCalls.at(-1).args).includes("--app"));
+  assert.ok(mod.busy, "cleared filter read is in flight");
+  state.responses.push(okData());
+  releases[2](okData());
+  await flush();
+  assert.equal(mod.data.app_filter, null);
+  assert.ok(!mod.busy);
+  assert.equal(mod.again, false);
+});
+
+test("polling is skipped when hidden or inactive and a timer tick during a busy read coalesces", async () => {
+  const releases = [];
+  const pending = () => new Promise((resolve) => { releases.push(resolve); });
+  const { mod, state, tick } = harness();
+  await flush();
+  assert.equal(state.execCalls.length, 1);
+  state.root.children[0].hidden = true;
+  await tick();
+  assert.equal(state.execCalls.length, 1, "hidden panel does not poll");
+  state.root.children[0].hidden = false;
+  state.winActive = false;
+  await tick();
+  assert.equal(state.execCalls.length, 1, "inactive window does not poll");
+  state.winActive = true;
+  state.responses.push(pending());
+  state.timers[0].fn(cx); // poll starts a read
+  assert.equal(state.execCalls.length, 2);
+  state.timers[0].fn(cx); // tick while busy -> coalesced
+  state.timers[0].fn(cx);
+  assert.equal(state.execCalls.length, 2, "ticks while busy do not spawn extra reads");
+  releases[0]({ unchanged: true, fingerprint: "fp-7d" });
+  await flush();
+  assert.equal(state.execCalls.length, 2, "ticks for the same filter are dropped, not queued");
+  // A filter change during an in-flight poll still gets its own trailing read.
+  state.responses.push(pending());
+  await tick();
+  assert.equal(state.execCalls.length, 3);
+  state.responses.push(okData({ window: "14d" }));
+  mod.setPeriod("14d", cx);
+  releases[1]({ unchanged: true, fingerprint: "fp-7d" });
+  await flush();
+  assert.equal(state.execCalls.length, 4);
+  assert.equal(mod.data.window, "14d");
+  // Manual-only: even a late callback from the old timer issues no read, and no new timer is registered.
+  const before = state.timers.length;
+  mod.setRefreshMs(0, cx);
+  assert.equal(state.timers.length, before, "Manual only registers no timer");
+  state.timers[before - 1].fn(cx);
+  await flush();
+  assert.equal(state.execCalls.length, 4);
+});
+
+test("providers and budgets match on (app_type, provider_id) when ids collide across apps", async () => {
+  const data = okData();
+  data.providers = [
+    { id: "shared", app_type: "claude", name: "Claude Shared", is_current: true, limit_daily_usd: 10, limit_monthly_usd: null, is_healthy: true, consecutive_failures: 0 },
+    { id: "shared", app_type: "codex", name: "Codex Shared", is_current: true, limit_daily_usd: 4, limit_monthly_usd: null, is_healthy: true, consecutive_failures: 0 },
+    { id: "solo", app_type: "gemini", name: "Gemini Solo", is_current: false, limit_daily_usd: 2, limit_monthly_usd: 8, is_healthy: true, consecutive_failures: 0 },
+  ];
+  data.by_provider = [
+    { provider_id: "shared", app_type: "claude", requests: 3, total_tokens: 300, cost_usd: 2 },
+    { provider_id: "shared", app_type: "codex", requests: 2, total_tokens: 200, cost_usd: 3 },
+    { provider_id: "solo", requests: 1, total_tokens: 100, cost_usd: 1 },
+  ];
+  const { mod, cx: c } = harness({ response: data });
+  await flush();
+  let tree = mod.render();
+  assert.equal(find(tree, "usage-budget-fill-claude:shared-daily").props.w, 24);
+  assert.equal(find(tree, "usage-budget-fill-codex:shared-daily").props.w, 90);
+  // Unambiguous id without app_type on the spend row still matches.
+  assert.match(text(find(tree, "usage-budget-gemini:solo-daily")), /Daily limit \$2\.00 · window spend \$1\.00/);
+  assert.match(text(find(tree, "usage-budget-gemini:solo-monthly")), /Monthly limit \$8\.00 · window spend \$1\.00/);
+  // Providers tab (all agents) resolves names by (app_type, provider_id) too.
+  find(tree, "usage-tab-providers").handlers.click({}, c);
+  tree = mod.render();
+  const stats = text(find(tree, "usage-provider-stats"));
+  assert.match(stats, /Claude Shared/);
+  assert.match(stats, /Codex Shared/);
+  assert.match(stats, /Gemini Solo/);
+  // Ambiguous id without app_type on the spend row does not leak across providers.
+  data.by_provider = [{ provider_id: "shared", requests: 1, cost_usd: 9 }];
+  const other = harness({ response: data });
+  await flush();
+  const t2 = other.mod.render();
+  const t2all = text(t2);
+  assert.ok(!/window spend \$9\.00/.test(t2all), "bare ambiguous id is not attributed to either provider");
+  // A spend row for another app with the same id is ignored.
+  data.by_provider = [{ provider_id: "shared", app_type: "gemini", requests: 1, cost_usd: 7 }];
+  const third = harness({ response: data });
+  await flush();
+  assert.ok(!/window spend \$7\.00/.test(text(third.mod.render())));
+});
+
 test("wiring: main.js registers usage, layout declares the usage block, sync script includes the files", () => {
   const main = fs.readFileSync(path.join(runtime, "main.js"), "utf8");
   assert.match(main, /import \{ Usage \} from "\.\/views\/usage\.js"/);
@@ -523,4 +728,32 @@ test("wiring: main.js registers usage, layout declares the usage block, sync scr
   assert.match(sync, /'mods\/better-sidebar\/views\/usage\.js'/);
   assert.match(sync, /'mods\/better-sidebar\/usage_stats\.py'/);
   assert.match(sync, /'needs', 'messages', 'usage'/);
+});
+
+
+test("empty providers render without a null child and rapid agent picks trigger one read", async () => {
+  const { mod, state, cx: c } = harness({ response: { ...okData(), providers: [] } });
+  await flush();
+  assert.equal(find(mod.render(), "usage-section-providers"), undefined);
+  const callbacks = [];
+  c.timer.after = (ms, fn) => { callbacks.push(fn); return { cancel() {} }; };
+  mod.toggleApp("codex", c);
+  mod.toggleApp("claude", c);
+  assert.equal(state.execCalls.length, 1);
+  callbacks.forEach(fn => fn(c));
+  await flush();
+  assert.equal(state.execCalls.length, 2);
+  assert.deepEqual(Array.from(state.execCalls[1].args.slice(-4)), ["--app", "claude", "--app", "codex"]);
+});
+
+test("a transient database error is retried even when the file signature is unchanged", async () => {
+  const { mod, state, cx: c } = harness({ response: {
+    status: "unavailable", reason: "db_locked", window: "7d", fingerprint: "locked"
+  } });
+  await flush();
+  state.responses.push(okData());
+  mod.refresh(c);
+  await flush();
+  assert.ok(!state.execCalls[1].args.includes("--fingerprint"));
+  assert.equal(mod.data.status, "ok");
 });

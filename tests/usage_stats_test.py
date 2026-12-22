@@ -236,10 +236,12 @@ class UsageStatsTest(unittest.TestCase):
         self.assertTrue(result['mixed_semantics'])
         self.assertEqual(result['unknown_semantics_rows'], 1)
         self.assertEqual(result['semantics_rows'], {'0': 1, '1': 1, '2': 1})
-        self.assertEqual(len(result['by_provider']), 1)
-        self.assertEqual(result['by_provider'][0]['provider_id'], 'p1')
-        self.assertEqual(result['by_provider'][0]['requests'], 4)
-        self.assertAlmostEqual(result['by_provider'][0]['cost_usd'], 0.13)
+        providers = {(item['app_type'], item['provider_id']): item
+                     for item in result['by_provider']}
+        self.assertEqual(set(providers), {('claude', 'p1'), ('codex', 'p1')})
+        self.assertEqual(providers[('claude', 'p1')]['requests'], 3)
+        self.assertEqual(providers[('codex', 'p1')]['requests'], 1)
+        self.assertAlmostEqual(providers[('claude', 'p1')]['cost_usd'], 0.13)
 
     def test_non_overlapping_rollup_and_log_stitching(self):
         conn = self.make_db()
@@ -624,6 +626,172 @@ class UsageStatsTest(unittest.TestCase):
         self.assertEqual(self.collect('custom', start_date=start, end_date=end, apps=['agy', 'codex'], previous_fingerprint=same['fingerprint']), {'unchanged': True, 'fingerprint': same['fingerprint']})
         other = self.collect('custom', start_date=start, end_date=end, apps=['claude'])
         self.assertNotEqual(same['fingerprint'], other['fingerprint'])
+
+
+    def test_partial_rollup_coverage_dedups_per_date_app_provider_model(self):
+        conn = self.make_db()
+        day = TODAY - timedelta(days=1)
+        # Rollup covers only (day, claude, p1, m1).
+        self.add_rollup(conn, day, app='claude', provider='p1', model='m1',
+                        request_count=2, success_count=1, input_tokens=100,
+                        output_tokens=10, cost='0.05', avg_latency_ms=200)
+        # Covered log rows on the same date must not be counted again.
+        self.add_log(conn, day_at(1), app='claude', provider='p1', model='m1',
+                     input_tokens=999, output_tokens=99, cost='9')
+        # Uncovered keys on the same date (model / provider / app) must be kept.
+        self.add_log(conn, day_at(1), app='claude', provider='p1', model='m2',
+                     input_tokens=30, output_tokens=3, cost='0.02', status=500,
+                     latency=50)
+        self.add_log(conn, day_at(1), app='claude', provider='p2', model='m1',
+                     input_tokens=40, cost='0.03')
+        self.add_log(conn, day_at(1), app='codex', provider='p1', model='m1',
+                     input_tokens=50, cost='0.04')
+        # Invalid rollup dates are skipped with a warning instead of counted.
+        self.add_rollup(conn, '2026-12-19x', app='claude', provider='p9',
+                        model='bad', request_count=100, success_count=100,
+                        input_tokens=5000, cost='5')
+        conn.commit()
+
+        result = self.collect('7d')
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(result['totals']['requests'], 5)
+        self.assertEqual(result['totals']['success_requests'], 3)
+        self.assertEqual(result['totals']['non_200_requests'], 2)
+        self.assertEqual(result['totals']['total_input_tokens'], 220)
+        self.assertEqual(result['totals']['output_tokens'], 13)
+        self.assertAlmostEqual(result['totals']['cost_usd'], 0.14)
+        self.assertIn('invalid_rollup_dates_skipped: 1', result['warnings'])
+
+        daily = {item['date']: item for item in result['daily']}
+        self.assertEqual(daily[day.isoformat()]['requests'], 5)
+        self.assertEqual(daily[day.isoformat()]['total_input_tokens'], 220)
+
+        provider_map = {(item['app_type'], item['provider_id']): item
+                        for item in result['by_provider']}
+        self.assertEqual(set(provider_map),
+                         {('claude', 'p1'), ('claude', 'p2'), ('codex', 'p1')})
+        self.assertEqual(provider_map[('claude', 'p1')]['requests'], 3)
+        self.assertEqual(provider_map[('claude', 'p2')]['requests'], 1)
+        self.assertEqual(provider_map[('codex', 'p1')]['requests'], 1)
+
+        model_map = {item['model']: item for item in result['top_models']}
+        self.assertEqual(model_map['m1']['requests'], 4)
+        self.assertEqual(model_map['m2']['requests'], 1)
+
+        self.assertEqual(result['available_apps'], ['claude', 'codex'])
+        self.assertEqual(result['sources'], {
+            'rollup_rows': 1,
+            'rollup_days': 1,
+            'log_rows': 3,
+            'log_days': 1,
+            'overlap_days_excluded': 1,
+        })
+        # Rollup semantics and log semantics remain separate records.
+        self.assertEqual(result['semantics_rows'], {'2': 4})
+
+    def test_partial_rollup_with_mixed_semantics_and_excluded_app(self):
+        conn = self.make_db()
+        day = (TODAY - timedelta(days=2)).isoformat()
+        self.add_rollup(conn, day, app='claude', provider='p1', model='m1',
+                        request_count=2, success_count=2, input_tokens=1000,
+                        cache_read=400, cost='0.10', semantics=1)
+        self.add_log(conn, day_at(2), app='claude', provider='p1', model='m1',
+                     semantics=1, input_tokens=1000, cache_read=400, cost='9')
+        self.add_log(conn, day_at(2), app='claude', provider='p1', model='m2',
+                     semantics=1, input_tokens=600, cache_read=200, cost='0.01')
+        self.add_log(conn, day_at(2), app='claude', provider='p1', model='m2',
+                     semantics=2, input_tokens=50, cache_read=25, cost='0.01')
+        self.add_log(conn, day_at(2), app='codex', provider='p1', model='m1',
+                     semantics=1, input_tokens=300, cache_read=100, cost='0.02')
+        conn.commit()
+
+        result = self.collect('7d', app='claude')
+        self.assertEqual(result['totals']['requests'], 4)
+        self.assertEqual(result['totals']['uncached_input_tokens'], 1050)
+        self.assertEqual(result['totals']['total_input_tokens'], 1675)
+        self.assertEqual(result['totals']['cache_read_tokens'], 625)
+        self.assertAlmostEqual(result['totals']['cost_usd'], 0.12)
+        self.assertTrue(result['mixed_semantics'])
+        # One rollup record (two requests) and two uncovered log records.
+        self.assertEqual(result['semantics_rows'], {'1': 2, '2': 1})
+        self.assertEqual(result['available_apps'], ['claude', 'codex'])
+        models = {item['model']: item for item in result['top_models']}
+        self.assertEqual(models['m1']['total_input_tokens'], 1000)
+        self.assertEqual(models['m2']['total_input_tokens'], 675)
+        self.assertEqual(models['m2']['uncached_input_tokens'], 450)
+        self.assertEqual(
+            [(item['app_type'], item['provider_id'], item['requests'])
+             for item in result['by_provider']],
+            [('claude', 'p1', 4)],
+        )
+
+    def test_by_provider_groups_and_orders_by_app_type_and_provider_id(self):
+        conn = self.make_db()
+        self.add_log(conn, NOW, app='claude', provider='p1', input_tokens=100)
+        self.add_log(conn, NOW, app='codex', provider='p1', input_tokens=300)
+        self.add_log(conn, NOW, app='claude', provider='p2', input_tokens=50)
+        self.add_rollup(conn, TODAY - timedelta(days=1), app='codex', provider='p1',
+                        request_count=2, success_count=2, input_tokens=100,
+                        cost='0.02')
+        conn.commit()
+
+        result = self.collect('7d')
+        self.assertEqual(
+            [(item['app_type'], item['provider_id'], item['requests'])
+             for item in result['by_provider']],
+            [('codex', 'p1', 3), ('claude', 'p1', 1), ('claude', 'p2', 1)],
+        )
+        for item in result['by_provider']:
+            self.assertIn('app_type', item)
+            self.assertIn('provider_id', item)
+
+        filtered = self.collect('7d', app='codex')
+        self.assertEqual(
+            [(item['app_type'], item['provider_id'], item['requests'])
+             for item in filtered['by_provider']],
+            [('codex', 'p1', 3)],
+        )
+        self.assertEqual(filtered['available_apps'], ['codex', 'claude'])
+
+    def test_rollup_only_covers_matching_model_variants(self):
+        conn = self.make_db()
+        self.add_rollup(conn, TODAY, request_count=3)
+        self.add_log(conn, NOW)
+        conn.execute("UPDATE proxy_request_logs SET request_model='other'")
+        self.add_log(conn, NOW)
+        conn.commit()
+        result = self.collect('today')
+        self.assertEqual(result['totals']['requests'], 4)
+        self.assertEqual(result['daily'][0]['source'], 'mixed')
+
+    def test_log_queries_are_aggregated_or_bounded(self):
+        conn = self.make_db()
+        for _ in range(3):
+            self.add_log(conn, NOW, input_tokens=10, cost='0.01')
+        conn.commit()
+
+        statements = []
+        real_connect = sqlite3.connect
+
+        def recording_connect(*args, **kwargs):
+            wrapped = real_connect(*args, **kwargs)
+            wrapped.set_trace_callback(statements.append)
+            return wrapped
+
+        with patch.object(usage_stats.sqlite3, 'connect', side_effect=recording_connect):
+            result = self.collect('today')
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(result['totals']['requests'], 3)
+
+        log_sql = [sql for sql in statements
+                   if 'proxy_request_logs' in sql and not sql.lstrip().upper().startswith('PRAGMA')]
+        self.assertTrue(log_sql)
+        for sql in log_sql:
+            upper = sql.upper()
+            self.assertTrue(
+                ' GROUP BY ' in upper or ' DISTINCT ' in upper or ' LIMIT ' in upper,
+                sql,
+            )
 
 
 if __name__ == '__main__':

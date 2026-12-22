@@ -97,6 +97,63 @@ export function appName(app) {
   return APP_META[app]?.name ?? (app || "Unknown");
 }
 
+// Agent dropdown candidates in a stable order: known apps in APP_META order,
+// followed by any extra apps seen in the data (sorted) so their position never
+// depends on the order the collector happened to return.
+export function agentOptions(data, picked = []) {
+  const present = new Set([
+    ...(Array.isArray(data?.available_apps) ? data.available_apps : []),
+    ...(Array.isArray(data?.by_app) ? data.by_app.map((a) => a?.app_type) : []),
+    ...(Array.isArray(data?.by_provider) ? data.by_provider.map((r) => r?.app_type) : []),
+    ...(Array.isArray(picked) ? picked : []),
+  ].filter((app) => typeof app === "string" && app));
+  const known = Object.keys(APP_META).filter((app) => APP_META[app].icon || present.has(app));
+  const extra = [...present].filter((app) => !Object.prototype.hasOwnProperty.call(APP_META, app)).sort();
+  return [...known, ...extra];
+}
+
+function providerKey(appType, id) {
+  return `${appType ?? ""}\u0000${id ?? ""}`;
+}
+
+// Match a by_provider / recent log row to its provider entry by (app_type, id).
+// Rows without app_type only match when the provider id occurs under one app.
+function findProvider(providers, row) {
+  const id = String(row?.provider_id ?? "");
+  if (!id) return null;
+  if (row?.app_type) {
+    return providers.find((p) => String(p.id ?? "") === id && (p.app_type ?? "") === row.app_type) || null;
+  }
+  const matches = providers.filter((p) => String(p.id ?? "") === id);
+  return matches.length === 1 ? matches[0] : null;
+}
+
+// Window spend per provider entry, keyed by the provider object, matched on
+// (app_type, provider_id) so the same id under two apps does not collide.
+function providerSpends(providers, byProvider) {
+  const exact = new Map();
+  const bare = new Map();
+  for (const row of Array.isArray(byProvider) ? byProvider : []) {
+    if (!row || typeof row.provider_id !== "string") continue;
+    if (row.app_type) exact.set(providerKey(row.app_type, row.provider_id), row);
+    else if (!bare.has(row.provider_id)) bare.set(row.provider_id, row);
+  }
+  const appsById = new Map();
+  for (const p of providers) {
+    const id = String(p.id ?? "");
+    if (!appsById.has(id)) appsById.set(id, new Set());
+    appsById.get(id).add(p.app_type ?? "");
+  }
+  const spends = new Map();
+  for (const p of providers) {
+    const id = String(p.id ?? "");
+    const row = exact.get(providerKey(p.app_type ?? "", id)) ||
+      (appsById.get(id)?.size === 1 ? bare.get(id) : null);
+    spends.set(p, row || null);
+  }
+  return spends;
+}
+
 export function unavailableMessage(reason) {
   return UNAVAILABLE_MESSAGES[reason] ?? "Usage data is not available.";
 }
@@ -404,14 +461,14 @@ function metricRow(id, title, parts, t, icon = null) {
     .child(div().flex_none().text_size(10).text_color(t.muted).child(parts.join(" · ")));
 }
 
-function budgetRow(provider, kind, label, limit, spend, t) {
+function budgetRow(id, kind, label, limit, spend, t) {
   const ratio = spend !== null && limit > 0 ? Math.max(0, Math.min(1, spend / limit)) : 0;
   const fill = ratio > 0 ? Math.max(1, Math.round(BUDGET_W * ratio)) : 0;
   const text = `${label} ${money(limit)}` + (spend !== null ? ` · window spend ${money(spend)}` : "");
-  return v_flex().id(`usage-budget-${provider.id}-${kind}`).flex_none().gap(2)
+  return v_flex().id(`usage-budget-${id}-${kind}`).flex_none().gap(2)
     .child(div().text_size(10).text_color(t.muted).child(text))
-    .child(h_flex().id(`usage-budget-track-${provider.id}-${kind}`).w(BUDGET_W).h(4).rounded(2).bg(t.border)
-      .when(fill > 0, (el) => el.child(div().id(`usage-budget-fill-${provider.id}-${kind}`)
+    .child(h_flex().id(`usage-budget-track-${id}-${kind}`).w(BUDGET_W).h(4).rounded(2).bg(t.border)
+      .when(fill > 0, (el) => el.child(div().id(`usage-budget-fill-${id}-${kind}`)
         .h(4).w(fill).rounded(2).bg(ratio >= 1 ? t.blocked : t.accent))));
 }
 
@@ -459,7 +516,7 @@ export class Usage {
     this.fingerprint = null;
     this.busy = false;
     this.again = false;
-    this.gen = 0;
+    this.running = null;
     this.generation = 0;
     this.checkedAt = 0;
     this.timer = null;
@@ -485,7 +542,7 @@ export class Usage {
     const ms = this.refreshMs;
     if (ms <= 0 || typeof cx?.timer?.every !== "function") return;
     this.timer = cx.timer.every(ms, (ctx) => {
-      if (this.visible()) this.refresh(ctx);
+      if (this.refreshMs === ms && this.visible()) this.refresh(ctx);
     });
   }
 
@@ -508,7 +565,10 @@ export class Usage {
       start = picked.start;
       end = picked.end;
     }
-    if (period === this.period && start === this.customStart && end === this.customEnd) return true;
+    if (period === this.period && start === this.customStart && end === this.customEnd) {
+      if (this.dateOpen) { this.dateOpen = false; cx.notify(); }
+      return true;
+    }
     this.period = period;
     this.customStart = start;
     this.customEnd = end;
@@ -530,14 +590,26 @@ export class Usage {
 
   setApps(apps, cx, close = true) {
     const next = [...new Set((apps ?? []).filter((a) => typeof a === "string" && a))].sort();
-    if (sameApps(next, this.apps)) return;
+    if (sameApps(next, this.apps)) {
+      if (close && this.agentOpen) { this.agentOpen = false; cx.notify(); }
+      return;
+    }
     this.apps = next;
     if (close) this.agentOpen = false;
     this.generation++;
     this.data = null;
     this.fingerprint = null;
     this.checkedAt = 0;
-    this.refresh(cx);
+    // Delay rapid ticks in the open menu so only the final selection starts Python.
+    if (!close && !this.busy && cx.timer?.after) {
+      const generation = this.generation;
+      this.filterTimer?.cancel?.();
+      this.filterTimer = cx.timer.after(180, (ctx) => {
+        if (this.generation === generation && this.filterTimer) this.refresh(ctx);
+      });
+    } else {
+      this.refresh(cx);
+    }
     cx?.notify?.();
   }
 
@@ -553,9 +625,20 @@ export class Usage {
   }
 
   refresh(cx) {
-    if (this.busy) { this.again = true; return; }
+    this.filterTimer?.cancel?.();
+    this.filterTimer = null;
+    // Coalesce: while a read is in flight, only a changed filter queues a single
+    // trailing read. Overlapping polls for the same filter are dropped.
+    if (this.busy) {
+      if (this.generation !== this.running) {
+        this.again = true;
+      }
+      return;
+    }
     this.busy = true;
+    this.again = false;
     const generation = this.generation;
+    this.running = generation;
     const period = this.period;
     const apps = [...this.apps];
     const range = period === "custom" ? { start: this.customStart, end: this.customEnd } : null;
@@ -563,7 +646,7 @@ export class Usage {
     const matches = (d) => d && d.window === period &&
       (period !== "custom" || (d.start_date === range.start && d.end_date === range.end)) &&
       sameApps(d.app_filter ?? [], apps);
-    const previous = matches(this.data) ? this.fingerprint : null;
+    const previous = matches(this.data) && this.data.totals ? this.fingerprint : null;
     const args = [
       "-I", "-B", "-X", "utf8",
       home + "/mods/better-sidebar/usage_stats.py",
@@ -600,8 +683,8 @@ export class Usage {
         }
       } finally {
         this.busy = false;
-        if (this.again) { this.again = false; this.refresh(ctx); }
-        ctx.notify();
+        if (this.again) this.refresh(ctx);
+        ctx?.notify?.();
       }
     });
   }
@@ -734,13 +817,7 @@ export class Usage {
   renderAgentDropdown(t, data) {
     const open = this.agentOpen;
     const picked = this.apps;
-    const allApps = Array.from(new Set([
-      ...(Array.isArray(data?.available_apps) ? data.available_apps : []),
-      ...(Array.isArray(data?.by_app) ? data.by_app.map((a) => a.app_type) : []),
-      ...picked,
-    ])).filter(Boolean);
-    // Show every app CC Switch ships an icon for, then any extra app with data.
-    for (const app of Object.keys(APP_META)) if (APP_META[app].icon && !allApps.includes(app)) allApps.push(app);
+    const allApps = open ? this.menuApps : null;
     const label = picked.length === 0 ? "All agents"
       : picked.length <= 2 ? picked.map((a) => appName(a)).join(", ")
       : `${picked.length} agents`;
@@ -753,6 +830,7 @@ export class Usage {
       .on_click((_e, cx) => {
         cx?.stop_propagation?.();
         this.agentOpen = !this.agentOpen;
+        if (this.agentOpen) this.menuApps = agentOptions(data, picked);
         this.dateOpen = false;
         cx?.notify?.();
       })
@@ -785,7 +863,7 @@ export class Usage {
     }
     menu.child(list);
     menu.child(h_flex().flex_none().gap(4).pt(2).mt(2).border_t(1).border_color(t.border)
-      .child(button("usage-agent-clear", "Clear", t, (cx) => { if (picked.length) this.setApps([], cx, true); }))
+      .child(button("usage-agent-clear", "Clear", t, (cx) => { this.setApps([], cx, true); }))
       .child(button("usage-agent-close", "Done", t, (cx) => { this.agentOpen = false; cx?.notify?.(); })));
     return wrap.child(menu);
   }
@@ -827,7 +905,8 @@ export class Usage {
     if (data.window === "all") dash.child(this.renderHeatmap(data, t));
     else dash.child(this.renderTrend(data, t));
     dash.child(this.renderDetails(data, t));
-    dash.child(this.renderProviders(data, t));
+    const providers = this.renderProviders(data, t);
+    if (providers) dash.child(providers);
 
     const sources = data.sources || {};
     dash.child(div().text_size(10).text_color(t.dim).child(
@@ -986,10 +1065,9 @@ export class Usage {
     const list = v_flex().id("usage-provider-stats").flex_none().gap(5);
     if (!rows.length) return list.child(div().text_size(11).text_color(t.dim).child("No provider data."));
     const providers = Array.isArray(data.providers) ? data.providers : [];
-    const apps = new Map(providers.map((p) => [p.id, p.app_type]));
     return list.children(rows.map((r, i) => {
-      const app = apps.get(r.provider_id) || "";
-      const known = providers.find((p) => p.id === r.provider_id && p.app_type === app) || providers.find((p) => p.id === r.provider_id);
+      const known = findProvider(providers, r);
+      const app = r.app_type || known?.app_type || "";
       const name = maskProviderName(known?.name || r.provider_id || "Provider");
       return metricRow("usage-provider-stat-" + i, name,
         [`${num(r.requests)} req`, `${compact(realTokens(r))} tok`, money(r.cost_usd)], t,
@@ -1038,15 +1116,10 @@ export class Usage {
     const providers = Array.isArray(data.providers) ? data.providers : [];
     if (!providers.length) return null;
     if (this.apps.length) return v_flex().id("usage-section-providers").flex_none();
-    const spendById = {};
-    if (Array.isArray(data.by_provider)) {
-      for (const row of data.by_provider) {
-        if (row && typeof row.provider_id === "string") spendById[row.provider_id] = row;
-      }
-    }
+    const spends = providerSpends(providers, data.by_provider);
     const rows = providers.map((p) => {
-      const id = String(p.id ?? "");
-      const name = maskProviderName(p.name ?? id ?? "Provider");
+      const id = p.app_type + ":" + p.id;
+      const name = maskProviderName(p.name ?? p.id ?? "Provider");
       const healthy = p.is_healthy === true ? "Healthy"
         : p.is_healthy === false
           ? "Unhealthy" + (numberOf(p.consecutive_failures) ? ` · ${num(p.consecutive_failures)} failures` : "")
@@ -1054,10 +1127,11 @@ export class Usage {
       const healthColor = p.is_healthy === true ? t.accent : p.is_healthy === false ? t.blocked : t.dim;
       const daily = finiteOrNull(p.limit_daily_usd);
       const monthly = finiteOrNull(p.limit_monthly_usd);
-      const spend = spendById[id] ? finiteOrNull(spendById[id].cost_usd) : null;
+      const spendRow = spends.get(p);
+      const spend = spendRow ? finiteOrNull(spendRow.cost_usd) : null;
       const budgets = [];
-      if (daily !== null) budgets.push(budgetRow(p, "daily", "Daily limit", daily, spend, t));
-      if (monthly !== null) budgets.push(budgetRow(p, "monthly", "Monthly limit", monthly, spend, t));
+      if (daily !== null) budgets.push(budgetRow(id, "daily", "Daily limit", daily, spend, t));
+      if (monthly !== null) budgets.push(budgetRow(id, "monthly", "Monthly limit", monthly, spend, t));
       return v_flex().id("usage-provider-" + id).flex_none().p(7).rounded(6).gap(3)
         .bg(t.background).border_1().border_color(t.border)
         .child(h_flex().flex_none().gap(6).items_center()

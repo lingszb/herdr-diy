@@ -224,7 +224,7 @@ def _file_signature(path: Path):
 def compute_fingerprint(db_path: Path, window: str, today: date, apps=None, start=None, end=None) -> str:
     resolved = Path(db_path)
     payload = {
-        'v': 3,
+        'v': 4,
         'path': str(resolved),
         'window': window,
         'apps': list(apps or []),
@@ -305,7 +305,7 @@ def _select(conn, table, columns, where_clause='', params=(), order_by=''):
         sql += ' WHERE ' + where_clause
     if order_by:
         sql += ' ORDER BY ' + order_by
-    return conn.execute(sql, params).fetchall()
+    return conn.execute(sql, params)
 
 
 def _empty_metrics():
@@ -493,8 +493,10 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
 
     missing_tables = []
     missing_columns = {}
+    model_keys = ("request_model", "pricing_model")
     for table, required in REQUIRED_COLUMNS.items():
         columns = _table_columns(conn, table)
+        model_keys = tuple(key for key in model_keys if key in columns)
         if not columns:
             missing_tables.append(table)
             continue
@@ -533,42 +535,14 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
     # --- Rollups in the window -------------------------------------------
     if start is not None:
         rollup_rows = _select(
-            conn, 'usage_daily_rollups', ROLLUP_SELECT,
+            conn, 'usage_daily_rollups', ROLLUP_SELECT + model_keys,
             'date >= ? AND date <= ?', (start_str, end_str), 'date',
         )
     else:
         rollup_rows = _select(
-            conn, 'usage_daily_rollups', ROLLUP_SELECT,
+            conn, 'usage_daily_rollups', ROLLUP_SELECT + model_keys,
             'date <= ?', (end_str,), 'date',
         )
-
-    # --- Raw logs in the window (grouped by local day) -------------------
-    _require_columns('proxy_request_logs', LOG_GROUP_COLUMNS)
-    end_ts = _day_start_ts(end_date + timedelta(days=1))
-    where = ['created_at IS NOT NULL', 'created_at < ?']
-    params = [end_ts]
-    if start is not None:
-        where.append('created_at >= ?')
-        params.append(_day_start_ts(start))
-    log_sql = (
-        "SELECT date(created_at, 'unixepoch', 'localtime') AS day, "
-        "app_type, provider_id, model, data_source, input_token_semantics AS sem, "
-        "COUNT(*) AS requests, "
-        "COALESCE(SUM(CASE WHEN status_code = 200 THEN 1 ELSE 0 END), 0) AS success, "
-        "COALESCE(SUM(input_tokens), 0) AS input_tokens, "
-        "COALESCE(SUM(output_tokens), 0) AS output_tokens, "
-        "COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, "
-        "COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens, "
-        "COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0) AS cost_usd, "
-        "COALESCE(SUM(CASE WHEN CAST(total_cost_usd AS REAL) = 0 THEN 1 ELSE 0 END), 0) "
-        "AS zero_cost_requests, "
-        "COALESCE(SUM(latency_ms), 0) AS latency_sum, "
-        "COALESCE(SUM(CASE WHEN latency_ms IS NOT NULL THEN 1 ELSE 0 END), 0) "
-        "AS latency_count "
-        "FROM proxy_request_logs WHERE " + ' AND '.join(where) + " "
-        "GROUP BY day, app_type, provider_id, model, data_source, sem"
-    )
-    log_rows = conn.execute(log_sql, params).fetchall()
 
     total = _empty_metrics()
     by_day = {}
@@ -591,13 +565,22 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
         _add_metrics(by_day.setdefault(day, _empty_metrics()), metrics)
         _add_metrics(by_app.setdefault(app_type, _empty_metrics()), metrics)
         _add_metrics(by_model.setdefault(model, _empty_metrics()), metrics)
-        _add_metrics(by_provider.setdefault(provider_id, _empty_metrics()), metrics)
+        _add_metrics(by_provider.setdefault((app_type, provider_id), _empty_metrics()), metrics)
         if data_source:
             source_key = (app_type, data_source)
             _add_metrics(sources_by_app.setdefault(source_key, _empty_metrics()), metrics)
         semantics_rows[sem] = semantics_rows.get(sem, 0) + record_count
 
-    # Rollups take precedence for every date they cover.
+    # One key per rollup, never one per raw request. NULL variants in logs
+    # correspond to empty strings in the non-null rollup primary key.
+    covered = set()
+
+    def coverage_key(day, row):
+        return (day, row['app_type'], row['provider_id'], row['model'],
+                *(row[key] or '' for key in model_keys))
+
+    selected_rollup_days = set()
+    selected_log_days = set()
     rollup_row_count = 0
     for row in rollup_rows:
         day = row['date']
@@ -605,6 +588,9 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
             invalid_rollup_dates += 1
             continue
         rollup_days.add(day)
+        covered.add(coverage_key(day, row))
+        if not app_filters or row['app_type'] in app_filters:
+            selected_rollup_days.add(day)
         rollup_row_count += 1
         requests = max(0, _to_int(row['request_count']))
         success = min(max(0, _to_int(row['success_count'])), requests)
@@ -628,16 +614,49 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
     if invalid_rollup_dates:
         warnings.append('invalid_rollup_dates_skipped: %d' % invalid_rollup_dates)
 
-    log_days_all = set()
+    # --- Raw logs in the window (grouped by local day) -------------------
+    _require_columns('proxy_request_logs', LOG_GROUP_COLUMNS)
+    end_ts = _day_start_ts(end_date + timedelta(days=1))
+    where = ['created_at IS NOT NULL', 'created_at < ?']
+    params = [end_ts]
+    if start is not None:
+        where.append('created_at >= ?')
+        params.append(_day_start_ts(start))
+    # Keep the full rollup key when available. Older schemas may lack model variants.
+    variants = ''.join(', ' + key for key in model_keys) if covered else ''
+    _require_columns('proxy_request_logs', model_keys)
+    log_sql = (
+        "SELECT date(created_at, 'unixepoch', 'localtime') AS day, "
+        "app_type, provider_id, model, data_source, input_token_semantics AS sem" + variants + ", "
+        "COUNT(*) AS requests, "
+        "COALESCE(SUM(CASE WHEN status_code = 200 THEN 1 ELSE 0 END), 0) AS success, "
+        "COALESCE(SUM(input_tokens), 0) AS input_tokens, "
+        "COALESCE(SUM(output_tokens), 0) AS output_tokens, "
+        "COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, "
+        "COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens, "
+        "COALESCE(SUM(CAST(total_cost_usd AS REAL)), 0) AS cost_usd, "
+        "COALESCE(SUM(CASE WHEN CAST(total_cost_usd AS REAL) = 0 THEN 1 ELSE 0 END), 0) "
+        "AS zero_cost_requests, "
+        "COALESCE(SUM(latency_ms), 0) AS latency_sum, "
+        "COALESCE(SUM(CASE WHEN latency_ms IS NOT NULL THEN 1 ELSE 0 END), 0) "
+        "AS latency_count "
+        "FROM proxy_request_logs WHERE " + ' AND '.join(where) + " "
+        "GROUP BY day, app_type, provider_id, model, data_source, sem" + variants
+    )
+
+    excluded_days = set()
+    included_log_days = set()
     log_row_count = 0
-    for row in log_rows:
+    for row in conn.execute(log_sql, params):
         day = row['day']
         if not _valid_day(day):
             continue
-        log_days_all.add(day)
-        if day in rollup_days:
-            # This date is already represented by rollups; skip it to avoid double counting.
+        if covered and coverage_key(day, row) in covered:
+            excluded_days.add(day)
             continue
+        included_log_days.add(day)
+        if not app_filters or row['app_type'] in app_filters:
+            selected_log_days.add(day)
         requests = max(0, _to_int(row['requests']))
         if requests == 0:
             continue
@@ -656,10 +675,12 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
         log_row_count += requests
 
     for day in by_day:
-        day_source[day] = 'rollup' if day in rollup_days else 'logs'
+        if day in selected_rollup_days:
+            day_source[day] = 'mixed' if day in selected_log_days else 'rollup'
+        else:
+            day_source[day] = 'logs'
 
-    overlap_days = len(log_days_all & rollup_days)
-    included_log_days = log_days_all - rollup_days
+    overlap_days = len(excluded_days)
     unknown_semantics_rows = sum(
         count for sem, count in semantics_rows.items() if sem not in (1, 2)
     )
@@ -683,10 +704,13 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
     top_models = model_list[:TOP_MODELS_LIMIT]
 
     provider_list = [
-        {'provider_id': provider_id, **_finalize_metrics(metrics)}
-        for provider_id, metrics in by_provider.items()
+        {'app_type': app_type, 'provider_id': provider_id, **_finalize_metrics(metrics)}
+        for (app_type, provider_id), metrics in by_provider.items()
     ]
-    provider_list.sort(key=lambda item: (-item['total_tokens'], -item['requests'], item['provider_id']))
+    provider_list.sort(
+        key=lambda item: (-item['total_tokens'], -item['requests'],
+                           item['app_type'], item['provider_id'])
+    )
 
     daily = [
         {'date': day, 'source': day_source[day], **_finalize_metrics(by_day[day])}
@@ -819,6 +843,8 @@ def collect(window, db_path=None, previous_fingerprint=None, now=None, app=None,
         conn = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=3.0)
         conn.row_factory = sqlite3.Row
         conn.execute('PRAGMA query_only = ON')
+        # Use one read snapshot if CC Switch rolls up logs during collection.
+        conn.execute('BEGIN')
         return _collect(conn, path, window, start, end_date_obj, generated_at, fingerprint, filter_value)
     except sqlite3.OperationalError as exc:
         return _db_failure(base, fingerprint, exc)
