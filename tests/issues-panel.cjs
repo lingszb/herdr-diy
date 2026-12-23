@@ -131,7 +131,7 @@ test('Issue list uses gh, caches for a minute and ignores stale state responses'
     return new Promise(resolve => replies.push(resolve));
   };
   const I = load('issues.js', 'resetIssues, loadIssues, setIssueState', {
-    exec, ago, Date: { now: () => now },
+    exec, ago, Date: { now: () => now }, clearIssueWrites: () => {},
   });
   const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() { notices.push(1); } };
   const v = { root: '/repo', context: 'ctx', on: null, tab: 'issues', issueState: 'open' };
@@ -190,7 +190,7 @@ test('Issue list uses gh, caches for a minute and ignores stale state responses'
 test('Issue list reports gh failures and drops filters that vanished', async () => {
   let reply;
   const exec = async () => reply;
-  const I = load('issues.js', 'resetIssues, loadIssues', { exec, ago });
+  const I = load('issues.js', 'resetIssues, loadIssues', { exec, ago, clearIssueWrites: () => {} });
   const cx = { spawn(fn) { return fn(cx); }, notify() {} };
   const v = { root: '/repo', context: 'ctx', on: null, tab: 'issues', issueState: 'open' };
   I.resetIssues(v);
@@ -219,7 +219,7 @@ test('Issue list reports gh failures and drops filters that vanished', async () 
   assert.equal(v.issues[0].commentCount, 0);
 
   const failing = load('issues.js', 'resetIssues, loadIssues', {
-    exec: async () => { throw new Error('spawn gh ENOENT'); }, ago,
+    exec: async () => { throw new Error('spawn gh ENOENT'); }, ago, clearIssueWrites: () => {},
   });
   const missing = { root: '/repo', context: 'ctx', on: null, tab: 'issues', issueState: 'open' };
   failing.resetIssues(missing);
@@ -236,7 +236,9 @@ test('Issue detail is read lazily with its repository and stale replies are igno
     calls.push([cmd, args, opts]);
     return new Promise(resolve => replies.push(resolve));
   };
-  const I = load('issues.js', 'resetIssues, selectIssue', { exec, ago });
+  const I = load('issues.js', 'resetIssues, selectIssue', {
+    exec, ago, clearIssueWrites: () => {},
+  });
   const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
   const v = { root: '/repo', context: 'ctx', on: null, tab: 'issues', issueState: 'open' };
   I.resetIssues(v);
@@ -328,12 +330,16 @@ test('Issues panel renders list rows and detail without DOM errors', () => {
       ? (condition, build) => condition ? build(element) : element
       : (...args) => element,
   });
+  const IW = load('issuewrites.js', 'BAR_H, hasIssueActions, issueSlug, issueActionBar, issueCommentComposer', {
+    div: () => element, h_flex: () => element, v_flex: () => element, issueRepoFromUrl,
+  });
   const I = load('issues.js', 'issuesPanel', {
     ago,
     div: () => element, v_flex: () => element, h_flex: () => element,
     v_virtual_list: (_id, len, _row, key, render) => { for (let i = 0; i < len; i++) render({ start: i, end: i + 1 }); return element; },
     Scrollbar: { vertical: () => element },
     TextView: { markdown: () => element },
+    ...IW, clearIssueWrites: () => {},
   });
   const v = {
     root: '/repo', issueState: 'open', issueQuery: '', issueLabel: null, issueAssignee: null,
@@ -476,4 +482,251 @@ test('GitPanel initializes Issues state and loads it only on the Issues tab', ()
   assert.equal(calls.resetPrs, 1);
   assert.equal(calls.resetConfig, 1);
   assert.equal(calls.resetRefs, 1);
+});
+
+test('Issue write helpers build repo-scoped keys and validate user input', () => {
+  const IW = load('issuewrites.js',
+    'issueSlug, closeIssueKey, reopenIssueKey, hasIssueActions, validateCommentBody, parseCsvNames, buildEditArgs',
+    { issueRepoFromUrl });
+  const open = { number: 12, state: 'OPEN', url: 'https://github.com/acme/app/issues/12' };
+  const closed = { number: 12, state: 'CLOSED', url: 'https://github.com/acme/app/issues/12' };
+  assert.equal(IW.issueSlug(open), 'github.com/acme/app');
+  assert.equal(IW.issueSlug({ number: 1, state: 'OPEN', url: 'https://github.com/acme/app/pull/1' }), '');
+  assert.equal(IW.closeIssueKey(open), 'issue-close:github.com/acme/app#12:OPEN');
+  assert.equal(IW.reopenIssueKey(closed), 'issue-reopen:github.com/acme/app#12:CLOSED');
+  assert.equal(IW.hasIssueActions(open), true);
+  assert.equal(IW.hasIssueActions(closed), true);
+  assert.equal(IW.hasIssueActions({ ...open, url: '' }), false);
+  assert.equal(IW.hasIssueActions({ error: 'boom' }), false);
+  assert.equal(IW.hasIssueActions(null), false);
+
+  assert.equal(IW.validateCommentBody('  hello  '), 'hello');
+  assert.equal(IW.validateCommentBody('   \n\t'), null);
+  assert.equal(IW.validateCommentBody(null), null);
+
+  assert.deepEqual(IW.parseCsvNames(' bug, docs , bug ,, '), ['bug', 'docs']);
+  assert.deepEqual(IW.parseCsvNames('-x, bug, --repo=evil, -'), ['bug']);
+  assert.deepEqual(IW.parseCsvNames(''), []);
+  assert.deepEqual(IW.parseCsvNames(null), []);
+
+  assert.deepEqual(IW.buildEditArgs({
+    number: 12,
+    slug: 'github.com/acme/app',
+    addLabels: ['bug'],
+    removeLabels: ['docs'],
+    addAssignees: ['@me', 'bob'],
+    removeAssignees: ['alice'],
+  }), [
+    'issue', 'edit', '12', '--repo', 'github.com/acme/app',
+    '--add-label', 'bug', '--remove-label', 'docs',
+    '--add-assignee', '@me', '--add-assignee', 'bob', '--remove-assignee', 'alice',
+  ]);
+  assert.deepEqual(IW.buildEditArgs({ number: 1, slug: 'github.com/acme/app', addLabels: ['-x', 'ok'] }),
+    ['issue', 'edit', '1', '--repo', 'github.com/acme/app', '--add-label', 'ok']);
+});
+
+test('Issue close/reopen arms, re-reads state and refreshes after a write', async () => {
+  const commands = [], pending = [], detailRefreshes = [], listRefreshes = [];
+  let rereadState = 'OPEN';
+  const exec = async (cmd, args) => {
+    commands.push([cmd, args]);
+    if (args[1] === 'view') {
+      return { code: 0, stdout: JSON.stringify({ state: rereadState, labels: [], assignees: [] }), stderr: '' };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const ops = load('ops.js', 'op, confirmAction, refuse', { exec, READ: [], ABORT: {} });
+  const IW = load('issuewrites.js',
+    'toggleIssueState, closeIssueKey, reopenIssueKey, clearIssueWrites',
+    {
+      ...ops, issueRepoFromUrl,
+      loadIssueDetail: (_v, n, _cx, force) => detailRefreshes.push([n, force]),
+      loadIssues: (_v, _cx, force) => listRefreshes.push(force),
+    });
+  const cx = { notify() {}, timer: { after() {} }, spawn(fn) { pending.push(fn(cx)); } };
+  const d = { number: 7, state: 'OPEN', url: 'https://github.com/acme/app/issues/7' };
+  let cleared = 0;
+  const v = {
+    root: '/repo', context: 'ctx', blocked: () => false, refresh() {}, issueSel: 7, issueDetail: d,
+    armSeq: 0, issueAt: 123,
+    issueCommentInput: { set_value() { cleared++; } },
+    issueLabelInput: { set_value() { cleared++; } },
+    issueAssigneeInput: { set_value() { cleared++; } },
+  };
+
+  IW.toggleIssueState(v, d, 'CLOSED', cx);
+  assert.equal(commands.length, 0, 'first click only arms');
+  assert.equal(v.armed, IW.closeIssueKey(d));
+  rereadState = 'CLOSED';
+  IW.toggleIssueState(v, d, 'CLOSED', cx);
+  await Promise.all(pending);
+  assert.deepEqual(commands[0], ['gh', ['issue', 'view', '7', '--repo', 'github.com/acme/app', '--json', 'state,labels,assignees']]);
+  assert.equal(commands.length, 1, 'a changed state refuses before the write');
+  assert.equal(v.note.ok, false);
+  assert.match(v.note.text, /no longer open/);
+  assert.equal(detailRefreshes.length, 0);
+  assert.equal(listRefreshes.length, 0);
+
+  commands.length = pending.length = 0;
+  rereadState = 'OPEN';
+  IW.toggleIssueState(v, d, 'CLOSED', cx);
+  IW.toggleIssueState(v, d, 'CLOSED', cx);
+  await Promise.all(pending);
+  assert.deepEqual(commands[1][1], ['issue', 'close', '7', '--repo', 'github.com/acme/app']);
+  assert.equal(v.note.ok, true);
+  assert.equal(v.issueAt, 0);
+  assert.deepEqual(detailRefreshes, [[7, true]]);
+  assert.deepEqual(listRefreshes, [true]);
+
+  commands.length = pending.length = 0;
+  const closed = { ...d, state: 'CLOSED' };
+  v.issueDetail = closed;
+  rereadState = 'CLOSED';
+  IW.toggleIssueState(v, closed, 'OPEN', cx);
+  assert.equal(v.armed, IW.reopenIssueKey(closed));
+  IW.toggleIssueState(v, closed, 'OPEN', cx);
+  await Promise.all(pending);
+  assert.deepEqual(commands[1][1], ['issue', 'reopen', '7', '--repo', 'github.com/acme/app']);
+  assert.equal(v.note.ok, true);
+
+  // Switching issues drops an armed issue action and clears the drafts.
+  v.armed = IW.closeIssueKey(d);
+  IW.clearIssueWrites(v);
+  assert.equal(v.armed, null);
+  assert.equal(cleared, 3);
+});
+
+test('postIssueComment refuses bad input, uses --repo and clears the input after success', async () => {
+  const commands = [], pending = [], detailRefreshes = [], listRefreshes = [];
+  const exec = async (cmd, args) => {
+    commands.push([cmd, args]);
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const ops = load('ops.js', 'op, confirmAction, refuse', { exec, READ: [], ABORT: {} });
+  const IW = load('issuewrites.js', 'postIssueComment', {
+    ...ops, issueRepoFromUrl,
+    loadIssueDetail: (_v, n, _cx, force) => detailRefreshes.push([n, force]),
+    loadIssues: (_v, _cx, force) => listRefreshes.push(force),
+  });
+  const cx = { notify() {}, timer: { after() {} }, spawn(fn) { pending.push(fn(cx)); } };
+  let value = 'hello', clears = 0;
+  const d = { number: 9, state: 'OPEN', url: 'https://github.com/acme/app/issues/9' };
+  const v = {
+    root: '/repo', context: 'ctx', blocked: () => false, refresh() {}, issueSel: 9, issueDetail: d,
+    issueCommentInput: { value: () => value, set_value(x) { if (x === '') clears++; } },
+  };
+
+  IW.postIssueComment(v, d, '   ', cx);
+  assert.equal(commands.length, 0);
+  assert.equal(v.note.ok, false);
+  IW.postIssueComment(v, { ...d, url: '' }, 'hello', cx);
+  assert.equal(commands.length, 0);
+  assert.match(v.note.text, /repository/);
+
+  IW.postIssueComment(v, d, '  hello  ', cx);
+  await Promise.all(pending);
+  assert.deepEqual(commands[0], ['gh', ['issue', 'comment', '9', '--repo', 'github.com/acme/app', '--body', 'hello']]);
+  assert.equal(clears, 1);
+  assert.equal(v.note.ok, true);
+  assert.deepEqual(detailRefreshes, [[9, true]]);
+  assert.deepEqual(listRefreshes, [true]);
+});
+
+test('editIssueLabels and editIssueAssignees pass --repo and handle gh failures', async () => {
+  const commands = [], pending = [], detailRefreshes = [];
+  let reply = { code: 0, stdout: '', stderr: '' };
+  const exec = async (cmd, args) => {
+    commands.push([cmd, args]);
+    return reply;
+  };
+  const ops = load('ops.js', 'op, confirmAction, refuse', { exec, READ: [], ABORT: {} });
+  const IW = load('issuewrites.js', 'editIssueLabels, editIssueAssignees', {
+    ...ops, issueRepoFromUrl,
+    loadIssueDetail: (_v, n) => detailRefreshes.push(n),
+    loadIssues: () => {},
+  });
+  const cx = { notify() {}, timer: { after() {} }, spawn(fn) { pending.push(fn(cx)); } };
+  let labelClears = 0, assigneeClears = 0;
+  const d = { number: 9, state: 'OPEN', url: 'https://github.com/acme/app/issues/9' };
+  const v = {
+    root: '/repo', context: 'ctx', blocked: () => false, refresh() {}, issueSel: 9, issueDetail: d,
+    issueLabelInput: { set_value(x) { if (x === '') labelClears++; } },
+    issueAssigneeInput: { set_value(x) { if (x === '') assigneeClears++; } },
+  };
+
+  IW.editIssueLabels(v, d, { add: 'bug, docs, bug, -evil', remove: [] }, cx);
+  await Promise.all(pending);
+  assert.deepEqual(commands[0][1], [
+    'issue', 'edit', '9', '--repo', 'github.com/acme/app', '--add-label', 'bug', '--add-label', 'docs',
+  ]);
+  assert.equal(labelClears, 1);
+  assert.equal(v.note.ok, true);
+
+  commands.length = pending.length = 0;
+  IW.editIssueAssignees(v, d, { add: 'me, bob', remove: ['alice'] }, cx);
+  await Promise.all(pending);
+  assert.deepEqual(commands[0][1], [
+    'issue', 'edit', '9', '--repo', 'github.com/acme/app',
+    '--add-assignee', '@me', '--add-assignee', 'bob', '--remove-assignee', 'alice',
+  ]);
+  assert.equal(assigneeClears, 1);
+  assert.equal(v.note.ok, true);
+
+  const refreshesBefore = detailRefreshes.length;
+  reply = { code: 1, stdout: '', stderr: 'HTTP 403 Forbidden' };
+  commands.length = pending.length = 0;
+  IW.editIssueLabels(v, d, { add: ['x'], remove: [] }, cx);
+  await Promise.all(pending);
+  assert.equal(v.note.ok, false);
+  assert.match(v.note.text, /403/);
+  assert.equal(detailRefreshes.length, refreshesBefore, 'a failed write does not refresh');
+});
+
+test('Issue action bar and composer render cleanly under the DOM mock', () => {
+  const element = new Proxy({}, {
+    get: (_t, key) => key === 'when'
+      ? (condition, build) => condition ? build(element) : element
+      : (..._args) => element,
+  });
+  const states = [];
+  const InputState = { new(opts) { const s = { opts, text: '', value() { return this.text; }, set_value(x) { this.text = x; } }; states.push(s); return s; } };
+  const { issueActionBar, issueCommentComposer, initIssueWrites, clearIssueWrites } = load('issuewrites.js',
+    'issueActionBar, issueCommentComposer, initIssueWrites, clearIssueWrites', {
+      div: () => element, h_flex: () => element, v_flex: () => element, InputState,
+      issueRepoFromUrl, op() {}, confirmAction: () => false, refuse() {}, loadIssueDetail() {}, loadIssues() {},
+    });
+  const smalls = [], fields = [];
+  const v = {
+    blocked: () => false, busy: null, armed: null,
+    small(id, label, fn, _t, tone, opts) { smalls.push({ id, label, fn, tone, opts }); return element; },
+    field(id, state, _t) { fields.push([id, state]); return element; },
+  };
+  initIssueWrites(v);
+  assert.equal(states.length, 3);
+  assert.equal(fields.length, 0);
+  const t = { accent: '#1', border: '#2', muted: '#3', dim: '#4', hover: '#5', selected: '#6', ansi1: '#7', ansi2: '#8', ansi4: '#9', ansi6: '#a', foreground: '#b' };
+  const d = {
+    number: 5, state: 'OPEN', url: 'https://github.com/acme/app/issues/5',
+    labels: [{ name: 'bug' }], assignees: [{ login: 'bob' }],
+  };
+  assert.doesNotThrow(() => issueActionBar(v, d, t));
+  const toggle = smalls.find(x => x.id === 'gg-issue-toggle');
+  assert.equal(toggle.label, 'Close issue');
+  assert.equal(toggle.opts.icon, 'pr-closed');
+  smalls.length = 0;
+  issueActionBar(v, { ...d, state: 'CLOSED' }, t);
+  assert.equal(smalls.find(x => x.id === 'gg-issue-toggle').label, 'Reopen issue');
+
+  smalls.length = fields.length = 0;
+  assert.doesNotThrow(() => issueCommentComposer(v, d, t));
+  assert.deepEqual(fields.map(([id]) => id), ['gg-issue-comment-input', 'gg-issue-label-input', 'gg-issue-assignee-input']);
+  const ids = smalls.map(x => x.id);
+  for (const id of ['gg-issue-comment-send', 'gg-issue-label-add', 'gg-issue-label-del-0', 'gg-issue-assignee-add', 'gg-issue-assignee-me', 'gg-issue-assignee-del-0'])
+    assert.equal(ids.includes(id), true, id);
+
+  v.armed = 'issue-close:github.com/acme/app#5:OPEN';
+  v.issueCommentInput.set_value('draft');
+  clearIssueWrites(v);
+  assert.equal(v.armed, null);
+  assert.equal(v.issueCommentInput.value(), '');
 });

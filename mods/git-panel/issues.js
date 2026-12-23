@@ -1,12 +1,21 @@
 // The Issues tab of the Git Panel mod (Issue #3, Phase 1): a read-only view of the repository's
 // issues through the `gh` CLI. The list is filtered client-side by state, label, assignee and a text
 // query; one issue opens lazily in the detail panel with its Markdown body and comments. Quoted `>`
-// replies in comments can be folded per comment. No write operations live here (that is Phase 2).
+// replies in comments can be folded per comment. Write operations live in issuewrites.js.
 // Functions take the GitPanel view as `v` and keep their state on it under the `issue*` names.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Scrollbar, TextView, v_virtual_list } from "gpui-base";
 import { exec } from "herdr";
 import { ago } from "./prs.js";
+import {
+  BAR_H,
+  initIssueWrites,
+  clearIssueWrites,
+  hasIssueActions,
+  issueSlug,
+  issueActionBar,
+  issueCommentComposer,
+} from "./issuewrites.js";
 
 const LIST_FIELDS = "number,title,state,author,labels,assignees,updatedAt,comments,url";
 const VIEW_FIELDS = "number,title,state,body,author,labels,assignees,createdAt,updatedAt,url,comments";
@@ -202,6 +211,7 @@ function ghFailure(r) {
 // State and data loading
 
 function clearIssue(v) {
+  clearIssueWrites(v);
   v.issueSel = null;
   v.issueDetail = null;
   v.issueDetailLoading = false;
@@ -232,6 +242,7 @@ export function initIssues(v) {
     v.issueQuery = v.issueSearch.value().trim().toLowerCase();
     cx.notify();
   });
+  initIssueWrites(v);
   resetIssues(v);
 }
 
@@ -354,8 +365,8 @@ export function selectIssue(v, number, cx) {
 
 // Reads one issue's detail into `v.issueDetail` (only while it is still the selected one). The
 // repository comes from the issue's URL when there is one, so a number from another repository
-// cannot be read by mistake.
-function readIssue(v, number, cx) {
+// cannot be read by mistake. With `keep` the detail already shown stays until the new one arrives.
+function readIssue(v, number, cx, keep = false) {
   const context = v.context,
     root = v.root,
     on = v.on;
@@ -366,7 +377,7 @@ function readIssue(v, number, cx) {
   args.push("--json", VIEW_FIELDS);
   const seq = ++v.issueDetailSeq;
   v.issueDetailLoading = true;
-  v.issueDetail = null;
+  if (!keep) v.issueDetail = null;
   const same = () => v.issueDetailSeq === seq && v.issueSel === number && v.context === context;
   cx.spawn(async (cx) => {
     try {
@@ -385,6 +396,12 @@ function readIssue(v, number, cx) {
       }
     }
   });
+}
+
+// Re-reads the selected issue's detail (issuewrites.js calls this after a successful write).
+export function loadIssueDetail(v, number, cx, force = false) {
+  if (v.issueSel !== number) return;
+  readIssue(v, number, cx, Boolean(force));
 }
 
 function toggleIssueQuotes(v, index, cx) {
@@ -580,7 +597,7 @@ function commentView(v, issueNumber, index, comment, t) {
     );
 }
 
-function detailBody(v, d, t, mono, item) {
+function detailBody(v, d, t, mono, item, height = BODY_H) {
   const rawBody = String(d.body ?? "").replace(/\r\n?/g, "\n");
   const body = rawBody.trim().slice(0, MAX_BODY);
   const progress = parseTaskProgress(rawBody);
@@ -595,7 +612,7 @@ function detailBody(v, d, t, mono, item) {
     .min_h(0)
     .flex_none()
     .w_full()
-    .h(BODY_H)
+    .h(height)
     .overflow_y_scroll()
     .p(14)
     .gap(8)
@@ -678,7 +695,8 @@ function detailBody(v, d, t, mono, item) {
     .when(!body, (e) => e.child(div().flex_none().text_color(t.dim).child("No description")))
     .child(section(`Comments (${comments.length})`, t))
     .when(!comments.length, (e) => e.child(div().flex_none().text_color(t.dim).child("No comments")))
-    .children(comments.map((c, i) => commentView(v, d.number, i, c, t)));
+    .children(comments.map((c, i) => commentView(v, d.number, i, c, t)))
+    .when(Boolean(issueSlug(d)), (e) => e.child(issueCommentComposer(v, d, t)));
 }
 
 function detailPanel(v, t, mono) {
@@ -707,11 +725,12 @@ function detailPanel(v, t, mono) {
         { icon: "hide" },
       ),
     );
+  const bar = hasIssueActions(d);
   const body = !d
     ? div().p(14).text_color(t.dim).child("Loading…")
     : d.error
       ? div().p(14).text_color(t.ansi1).child(d.error)
-      : detailBody(v, d, t, mono, item);
+      : detailBody(v, d, t, mono, item, bar ? BODY_H - BAR_H : BODY_H);
   return v_flex()
     .h(PANEL_H)
     .flex_none()
@@ -719,6 +738,7 @@ function detailPanel(v, t, mono) {
     .border_t(1)
     .border_color(t.border)
     .child(head)
+    .when(bar, (e) => e.child(issueActionBar(v, d, t)))
     .child(body);
 }
 
