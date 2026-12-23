@@ -124,6 +124,8 @@ $helpers = @(
     'mods/better-sidebar/views/file-preview.js'
     'mods/better-sidebar/views/usage.js'
     'mods/better-sidebar/usage_stats.py'
+    'mods/better-sidebar/usage_recap.py'
+    'mods/better-sidebar/views/usage-charts.js'
     'mods/better-sidebar/defaults.js'
     'mods/better-sidebar/icons/arrow-down-a-z.svg'
     'mods/better-sidebar/icons/grip-vertical.svg'

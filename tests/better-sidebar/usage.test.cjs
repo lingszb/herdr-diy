@@ -117,7 +117,7 @@ const vmContext = vm.createContext({
   Date, JSON, Map, Set, Math, Number, Object, Array, String, Error, Promise, console,
   div: element, v_flex: element, h_flex: element, svg: element, image: element,
   Input: { new: (state) => element().id("input") },
-  InputState: inputState,
+  InputState: inputState, ScrollHandle: { new: () => ({}) },
   theme: () => new Proxy({}, { get: (_t, k) => String(k) }),
 });
 
@@ -157,13 +157,14 @@ function harness({ response = okData(), active = "usage", hidden = false, winAct
     },
   });
   loadView("views/find-node.js");
+  loadView("views/usage-charts.js");
   loadView("views/usage.js");
   const mod = new vmContext.Usage();
   mod.init({}, c);
   return { mod, state, cx: c, tick: async (ctx = cx) => { state.timers[0].fn(ctx); await flush(); } };
 }
 
-test("ok state renders masked KPI cards with pricing-table cost label, breakdowns, trend and providers", async () => {
+test("ok state renders masked KPI cards with compact cost label, breakdowns, trend and providers", async () => {
   const { mod, state } = harness();
   await flush();
   assert.equal(state.execCalls.length, 1);
@@ -175,7 +176,7 @@ test("ok state renders masked KPI cards with pricing-table cost label, breakdown
   assert.match(find(tree, "usage-kpi-tokens").props.tooltip, /In 1,000 \(cache read 900\) · Out 50/);
   // 900 cache read ÷ (100 uncached + 10 cache write + 900 cache read), CC Switch's口径
   assert.match(text(find(tree, "usage-kpi-cache")), /Cache hit rate 89\.1%/);
-  assert.match(text(find(tree, "usage-kpi-cost")), /Cost · pricing-table estimate \$1\.23/);
+  assert.match(text(find(tree, "usage-kpi-cost")), /Cost \$1\.23/);
   assert.match(find(tree, "usage-kpi-cost").props.tooltip, /Zero-cost requests: 3/);
   assert.match(find(tree, "usage-kpi-requests").props.tooltip, /Non-200: 1 \(8\.3%\)/);
   assert.match(text(find(tree, "usage-section-apps")), /Claude Code 8 req/);
@@ -346,7 +347,7 @@ test("KPI cells pick the trend metric and the arrow expands the token breakdown"
   find(tree, "usage-kpi-cost").handlers.click({}, c);
   tree = mod.render();
   assert.equal(mod.metric, "cost");
-  assert.match(text(find(tree, "usage-section-trend")), /Cost · pricing-table estimate · daily/);
+  assert.match(text(find(tree, "usage-section-trend")), /Cost · daily/);
   find(tree, "usage-kpi-toggle").handlers.click({}, c);
   tree = mod.render();
   assert.ok(find(tree, "usage-kpi-more"));
@@ -467,18 +468,10 @@ test("polling is gated on active window, visible panel and usage being the activ
   assert.equal(count(), base + 1, "polls when visible and active on usage");
 });
 
-test("Back restores the previous panel or hides the panel when there was none", async () => {
-  const withPrev = harness({ shared: { "better-sidebar.usage.previous": "files" } });
+test("Usage leaves panel toggling to the tab row", async () => {
+  const { mod } = harness();
   await flush();
-  find(withPrev.mod.render(), "usage-back").handlers.click({}, cx);
-  const plain = (value) => JSON.parse(JSON.stringify(value));
-  assert.deepEqual(plain(withPrev.state.commands), [{ name: "layout.select", args: { stack: "panel-body", child: "files" } }]);
-  const noPrev = harness({ shared: { "better-sidebar.usage.previous": null } });
-  await flush();
-  find(noPrev.mod.render(), "usage-back").handlers.click({}, cx);
-  assert.deepEqual(noPrev.state.commands.map((c) => c.name), ["layout.select", "layout.hide"]);
-  assert.equal(noPrev.state.commands[0].args.child, "files");
-  assert.equal(noPrev.state.commands[1].args.id, "panel");
+  assert.equal(find(mod.render(), "usage-back"), undefined);
 });
 
 test("the Agents heading no longer duplicates the Usage shortcut now that the tab row owns it", () => {
@@ -527,6 +520,7 @@ test("agents dropdown keeps a stable candidate order and lists extra data apps a
     .map((n) => n.id.slice("usage-agent-option-".length));
   find(mod.render(), "usage-agent-trigger").handlers.click({}, c);
   const first = optionIds(find(mod.render(), "usage-agent-menu"));
+  const scroll = mod.menuScroll;
   assert.deepEqual(first.slice(0, metaOrder.length), metaOrder, "known apps in APP_META order");
   assert.deepEqual(first.slice(metaOrder.length), ["aa-extra", "mm-extra", "zz-extra"], "extra apps sorted after known apps");
   // Toggling a selection must not reshuffle the list.
@@ -534,6 +528,7 @@ test("agents dropdown keeps a stable candidate order and lists extra data apps a
   assert.deepEqual(optionIds(find(mod.render(), "usage-agent-menu")), first);
   await flush();
   assert.deepEqual(optionIds(find(mod.render(), "usage-agent-menu")), first);
+  assert.equal(mod.menuScroll, scroll);
   // A reversed collector order still yields the same candidate list.
   const reversed = okData();
   reversed.available_apps = [...data.available_apps].reverse();
@@ -756,4 +751,73 @@ test("a transient database error is retried even when the file signature is unch
   await flush();
   assert.ok(!state.execCalls[1].args.includes("--fingerprint"));
   assert.equal(mod.data.status, "ok");
+});
+
+test("date overlay picks a calendar day, exact time, follow now and rolling 24h", async () => {
+  const { mod, state, cx: c } = harness();
+  await flush();
+  const click = id => find(mod.render(), id).handlers.click({}, c);
+  click("usage-date-trigger");
+  assert.equal(find(mod.render(), "usage-popover").props.max_h, 366);
+  click("usage-month-prev");
+  click("usage-month-next");
+  click("usage-day-2026-12-18");
+  assert.equal(mod.dateDraftStart.value(), "2026-12-18");
+  click("usage-time");
+  click("usage-now");
+  mod.startTime.set_value("26:60");
+  click("usage-date-apply");
+  assert.equal(state.execCalls.length, 1);
+  assert.match(text(mod.render()), /Check dates/);
+  mod.startTime.set_value("10:30");
+  click("usage-date-apply");
+  await flush();
+  assert.deepEqual(Array.from(state.execCalls.at(-1).args.slice(-4)), ["--start", "2026-12-18T10:30", "--end", "now"]);
+  click("usage-date-trigger");
+  click("usage-window-24h");
+  await flush();
+  assert.equal(state.execCalls.at(-1).args.at(-1), "24h");
+  click("usage-date-trigger");
+  click("usage-date-cancel");
+  assert.equal(mod.period, "24h");
+});
+
+test("chart and palette are persistent local display preferences without extra reads", async () => {
+  const { mod, state, cx: c } = harness();
+  await flush();
+  const click = id => find(mod.render(), id).handlers.click({}, c);
+  click("usage-settings");
+  click("usage-chart-dots");
+  click("usage-palette-amber");
+  click("usage-breakdown-setting");
+  assert.ok(find(mod.render(), "usage-dots"));
+  assert.equal(state.execCalls.length, 1);
+  const next = harness({ shared: state.shared });
+  await flush();
+  assert.equal(next.mod.style, "dots");
+  assert.equal(next.mod.palette, "amber");
+  assert.ok(next.mod.more);
+});
+
+test("recap is opt-in and expands a project into its matching sessions", async () => {
+  const { mod, state, cx: c } = harness();
+  await flush();
+  const click = id => find(mod.render(), id).handlers.click({}, c);
+  assert.ok(!state.execCalls[0].args.includes("--recap"));
+  const session = { id: "demo-thread", app_type: "codex", requests: 5, tokens: 400, cost_usd: 2, first: 1700000000, last: 1700000300 };
+  state.responses.push({ ...okData(), recap: { projects: [{ ...session, path: "D:/demo/alpha", sessions: [session] }],
+    log_requests: 6, unmatched_requests: 1, truncated: true } });
+  click("usage-recap");
+  await flush();
+  assert.ok(state.execCalls[1].args.includes("--recap"));
+  assert.match(text(mod.render()), /1 unassigned/);
+  assert.match(text(mod.render()), /Matched 83%/);
+  assert.equal(find(mod.render(), "usage-project-0-share").props.w, "83.33%");
+  assert.match(text(mod.render()), /D:\/demo\/alpha/);
+  assert.doesNotMatch(text(mod.render()), /demo-thread/);
+  click("usage-project-0");
+  assert.match(text(mod.render()), /Codex · demo-thread/);
+  click("usage-recap");
+  assert.equal(state.execCalls.length, 2);
+  assert.equal(find(mod.render(), "usage-projects"), undefined);
 });

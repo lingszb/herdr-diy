@@ -1,4 +1,5 @@
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -766,8 +767,8 @@ class UsageStatsTest(unittest.TestCase):
 
     def test_log_queries_are_aggregated_or_bounded(self):
         conn = self.make_db()
-        for _ in range(3):
-            self.add_log(conn, NOW, input_tokens=10, cost='0.01')
+        for i in range(5):
+            self.add_log(conn, NOW - timedelta(hours=i), app='claude', input_tokens=10, cost='0.01')
         conn.commit()
 
         statements = []
@@ -781,7 +782,7 @@ class UsageStatsTest(unittest.TestCase):
         with patch.object(usage_stats.sqlite3, 'connect', side_effect=recording_connect):
             result = self.collect('today')
         self.assertEqual(result['status'], 'ok')
-        self.assertEqual(result['totals']['requests'], 3)
+        self.assertEqual(result['totals']['requests'], 5)
 
         log_sql = [sql for sql in statements
                    if 'proxy_request_logs' in sql and not sql.lstrip().upper().startswith('PRAGMA')]
@@ -792,6 +793,364 @@ class UsageStatsTest(unittest.TestCase):
                 ' GROUP BY ' in upper or ' DISTINCT ' in upper or ' LIMIT ' in upper,
                 sql,
             )
+
+        # Minute-precise ranges still only use aggregated or bounded log reads
+        # and never touch daily rollups.
+        statements.clear()
+        with patch.object(usage_stats.sqlite3, 'connect', side_effect=recording_connect):
+            detail = self.collect('24h')
+        self.assertEqual(detail['status'], 'ok')
+        self.assertTrue(detail['detail_only'])
+        self.assertEqual(detail['totals']['requests'], 5)
+        self.assertFalse(any(
+            'usage_daily_rollups' in sql and not sql.lstrip().upper().startswith('PRAGMA')
+            for sql in statements
+        ))
+        detail_sql = [sql for sql in statements
+                      if 'proxy_request_logs' in sql and not sql.lstrip().upper().startswith('PRAGMA')]
+        self.assertTrue(detail_sql)
+        for sql in detail_sql:
+            upper = sql.upper()
+            self.assertTrue(
+                ' GROUP BY ' in upper or ' DISTINCT ' in upper or ' LIMIT ' in upper,
+                sql,
+            )
+
+    # ------------------------------------------------------------------
+    # Rolling 24h, minute-precise custom ranges and opt-in recap
+    # ------------------------------------------------------------------
+
+    def test_rolling_24h_window_bounds_and_fingerprint_per_minute(self):
+        conn = self.make_db()
+        self.add_log(conn, NOW - timedelta(hours=24, seconds=1), input_tokens=1)
+        self.add_log(conn, NOW - timedelta(hours=24), input_tokens=10)  # start inclusive
+        self.add_log(conn, NOW - timedelta(hours=13), input_tokens=20)
+        self.add_log(conn, NOW, input_tokens=40)  # now inclusive
+        self.add_log(conn, NOW + timedelta(seconds=1), input_tokens=80)  # future
+        # A rollup covering today must not be mixed into a rolling window.
+        self.add_rollup(conn, TODAY, request_count=50, success_count=50, input_tokens=5000, cost='5')
+        conn.commit()
+
+        first = self.collect('24h')
+        self.assertEqual(first['status'], 'ok')
+        self.assertEqual(first['window'], '24h')
+        self.assertTrue(first['detail_only'])
+        self.assertEqual(first['start_at'], '2026-12-21T12:00')
+        self.assertEqual(first['end_at'], '2026-12-22T12:00')
+        self.assertEqual(first['start_date'], '2026-12-21')
+        self.assertEqual(first['end_date'], '2026-12-22')
+        self.assertEqual(first['totals']['requests'], 3)
+        self.assertEqual(first['totals']['total_input_tokens'], 70)
+        self.assertEqual(first['sources']['rollup_rows'], 0)
+        self.assertEqual([item['date'] for item in first['daily']], ['2026-12-21', '2026-12-22'])
+
+        later_in_minute = NOW + timedelta(seconds=45)
+        # 12:00:45 still has the same 24h start (yesterday 12:00:45), i.e. the
+        # same minute bucket and the same displayed range, so it is cached.
+        cached = self.collect('24h', now=later_in_minute, previous_fingerprint=first['fingerprint'])
+        self.assertEqual(cached, {'unchanged': True, 'fingerprint': first['fingerprint']})
+
+        next_minute = NOW + timedelta(minutes=1)
+        refreshed = self.collect('24h', now=next_minute, previous_fingerprint=first['fingerprint'])
+        self.assertNotIn('unchanged', refreshed)
+        self.assertNotEqual(refreshed['fingerprint'], first['fingerprint'])
+        self.assertEqual(refreshed['start_at'], '2026-12-21T12:01')
+        self.assertEqual(refreshed['end_at'], '2026-12-22T12:01')
+        # The oldest request falls out and the request one second after NOW enters.
+        self.assertEqual(refreshed['totals']['requests'], 3)
+
+        two_minutes = NOW + timedelta(minutes=2)
+        dropped = self.collect('24h', now=two_minutes, previous_fingerprint=refreshed['fingerprint'])
+        self.assertNotIn('unchanged', dropped)
+        self.assertEqual(dropped['totals']['requests'], 3)
+        self.assertEqual(dropped['totals']['total_input_tokens'], 140)
+
+        self.assertEqual(self.collect('24h', app='codex')['fingerprint'] != first['fingerprint'], True)
+        self.assertTrue(usage_stats.WINDOWS['24h'] is None)
+
+    def test_custom_minute_range_reads_only_exact_logs_and_flags_detail_only(self):
+        conn = self.make_db()
+        target_day = TODAY - timedelta(days=1)
+        inside_start = datetime.combine(target_day, time(10, 30))
+        self.add_log(conn, inside_start - timedelta(seconds=1), input_tokens=1)  # before start
+        self.add_log(conn, inside_start, input_tokens=10, cost='0.01')  # start inclusive
+        self.add_log(conn, datetime.combine(target_day, time(12, 0, 59)), input_tokens=20)
+        self.add_log(conn, datetime.combine(target_day, time(12, 1)), input_tokens=2)  # after end minute
+        # Rollups on the range's dates cannot be attributed to minutes.
+        self.add_rollup(conn, target_day, request_count=7, success_count=7, input_tokens=700, cost='0.7')
+        self.add_rollup(conn, target_day - timedelta(days=1), request_count=3, success_count=3,
+                        input_tokens=300, cost='0.3')
+        conn.commit()
+
+        start = '2026-12-21T10:30'
+        end = '2026-12-21T12:00'
+        result = self.collect('custom', start_date=start, end_date=end)
+        self.assertEqual(result['status'], 'ok')
+        self.assertTrue(result['detail_only'])
+        self.assertEqual(result['start_at'], start)
+        self.assertEqual(result['end_at'], end)
+        self.assertEqual(result['start_date'], '2026-12-21')
+        self.assertEqual(result['end_date'], '2026-12-21')
+        self.assertEqual(result['totals']['requests'], 2)
+        self.assertEqual(result['totals']['total_input_tokens'], 30)
+        self.assertEqual(result['sources']['rollup_rows'], 0)
+        self.assertEqual([item['created_at'] for item in result['recent_logs']],
+                         [int(datetime.combine(target_day, time(12, 0, 59)).timestamp()),
+                          int(inside_start.timestamp())])
+
+        # Date + minute and date-only start share the same bounds and fingerprint.
+        date_start = self.collect('custom', start_date='2026-12-21', end_date=end)
+        self.assertTrue(date_start['detail_only'])
+        self.assertEqual(date_start['start_at'], '2026-12-21T00:00')
+        self.assertEqual(date_start['totals']['requests'], 3)
+        self.assertEqual(date_start['fingerprint'], self.collect(
+            'custom', start_date='2026-12-21T00:00', end_date=end)['fingerprint'])
+        self.assertNotEqual(date_start['totals']['requests'], self.collect(
+            'custom', start_date='2026-12-21', end_date='2026-12-21')['totals']['requests'])
+        date_only = self.collect('custom', start_date='2026-12-21', end_date='2026-12-21')
+        self.assertNotIn('detail_only', date_only)
+        self.assertNotIn('start_at', date_only)
+
+        # Fixed historical bounds do not move as the clock advances.
+        cached = self.collect('custom', start_date=start, end_date=end,
+                              previous_fingerprint=result['fingerprint'])
+        self.assertEqual(cached, {'unchanged': True, 'fingerprint': result['fingerprint']})
+        moved = self.collect('custom', start_date=start, end_date=end,
+                             now=NOW + timedelta(minutes=1),
+                             previous_fingerprint=result['fingerprint'])
+        self.assertEqual(moved, cached)
+
+        # Reversed or empty minute ranges are rejected, including degenerate ones.
+        for bad_start, bad_end in (
+            ('2026-12-21T12:01', '2026-12-21T12:00'),
+            ('2026-12-21T12:00:30', '2026-12-21T12:00'),
+            ('2026-12-22T13:00', '2026-12-21T12:00'),
+        ):
+            bad = self.collect('custom', start_date=bad_start, end_date=bad_end)
+            self.assertEqual((bad['status'], bad['reason']), ('unavailable', 'invalid_range'))
+        same_minute = self.collect('custom', start_date='2026-12-21T12:00', end_date='2026-12-21T12:00')
+        self.assertEqual(same_minute['status'], 'ok')
+        self.assertEqual(same_minute['end_at'], '2026-12-21T12:00')
+
+    def test_custom_end_now_is_clamped_to_current_minute(self):
+        conn = self.make_db()
+        self.add_log(conn, NOW - timedelta(minutes=5), input_tokens=10)
+        self.add_log(conn, NOW + timedelta(seconds=1), input_tokens=1)  # future
+        conn.commit()
+
+        start = (TODAY - timedelta(days=1)).isoformat()
+        first = self.collect('custom', start_date=start, end_date='now')
+        self.assertEqual(first['status'], 'ok')
+        self.assertTrue(first['detail_only'])
+        self.assertEqual(first['start_at'], start + 'T00:00')
+        self.assertEqual(first['end_at'], '2026-12-22T12:00')
+        self.assertEqual(first['start_date'], start)
+        self.assertEqual(first['end_date'], '2026-12-22')
+        self.assertEqual(first['totals']['requests'], 1)
+
+        cached = self.collect('custom', start_date=start, end_date='now',
+                              now=NOW + timedelta(seconds=20),
+                              previous_fingerprint=first['fingerprint'])
+        self.assertEqual(cached, {'unchanged': True, 'fingerprint': first['fingerprint']})
+
+        later = self.collect('custom', start_date=start, end_date='now',
+                             now=NOW + timedelta(minutes=1),
+                             previous_fingerprint=first['fingerprint'])
+        self.assertNotIn('unchanged', later)
+        self.assertNotEqual(later['fingerprint'], first['fingerprint'])
+        self.assertEqual(later['end_at'], '2026-12-22T12:01')
+        self.assertEqual(later['totals']['requests'], 2)  # NOW + 1 second is now in the past
+        # A minute end in the future is clamped to now, like future dates.
+        clamped = self.collect('custom', start_date=start, end_date='2026-12-22T15:00')
+        self.assertEqual(clamped['status'], 'ok')
+        self.assertTrue(clamped['detail_only'])
+        self.assertEqual(clamped['end_at'], '2026-12-22T12:00')
+        self.assertEqual(clamped['totals']['requests'], 1)
+        self.assertEqual(clamped['fingerprint'], first['fingerprint'])
+
+        # Legacy date-only ranges do not depend on the current minute.
+        date_only_a = self.collect('custom', start_date=start, end_date=TODAY.isoformat())
+        date_only_b = self.collect('custom', start_date=start, end_date=TODAY.isoformat(),
+                                   now=NOW + timedelta(minutes=7))
+        self.assertEqual(date_only_a['fingerprint'], date_only_b['fingerprint'])
+        self.assertNotIn('detail_only', date_only_a)
+
+    def test_recap_is_opt_in_and_degrades_independently(self):
+        conn = self.make_db()
+        self.add_log(conn, NOW, app='claude', input_tokens=10)
+        self.add_log(conn, NOW, app='codex', input_tokens=20)
+        conn.commit()
+
+        # Opt-in only: default results have no recap field.
+        plain = self.collect('today')
+        self.assertNotIn('recap', plain)
+
+        calls = []
+
+        class FakeModule:
+            @staticmethod
+            def collect_recap(conn_, where, params, apps):
+                calls.append((list(where), list(params), list(apps)))
+                return {'status': 'ok', 'headline': 'synthetic'}
+
+        with patch.object(usage_stats, '_load_recap', return_value=FakeModule):
+            result = self.collect('custom', start_date='2026-12-22T10:00', end_date='now', app='codex',
+                                  recap=True)
+            self.assertEqual(result['status'], 'ok')
+            self.assertEqual(result['recap'], {'status': 'ok', 'headline': 'synthetic'})
+            self.assertEqual(len(calls), 1)
+            where, params, apps = calls[0]
+            self.assertEqual(where, ['created_at IS NOT NULL', 'created_at < ?', 'created_at >= ?'])
+            self.assertEqual(params, [int(NOW.timestamp()) + 1,
+                                      int(datetime(2026, 12, 22, 10, 0).timestamp())])
+            self.assertEqual(apps, ['codex'])
+
+            # Fingerprint includes the recap switch (caller-cached hit skips SQL).
+            self.assertNotEqual(result['fingerprint'], plain['fingerprint'])
+            cached = self.collect('custom', start_date='2026-12-22T10:00', end_date='now', app='codex',
+                                  recap=True, previous_fingerprint=result['fingerprint'])
+            self.assertEqual(cached, {'unchanged': True, 'fingerprint': result['fingerprint']})
+            without_fake = self.collect('custom', start_date='2026-12-22T10:00', end_date='now',
+                                        app='codex', recap=False, previous_fingerprint=result['fingerprint'])
+            self.assertNotIn('unchanged', without_fake)
+            self.assertNotIn('recap', without_fake)
+            self.assertEqual(without_fake['fingerprint'], self.collect(
+                'custom', start_date='2026-12-22T10:00', end_date='now', app='codex')['fingerprint'])
+
+        # Missing module: stats stay ok and recap degrades on its own.
+        with patch.object(usage_stats, '_recap_module_path', return_value=self.dir / 'absent.py'):
+            missing = self.collect('today', recap=True)
+        self.assertEqual(missing['status'], 'ok')
+        self.assertEqual(missing['totals']['requests'], 2)
+        self.assertEqual(missing['recap'], {'status': 'unavailable', 'reason': 'recap_unavailable'})
+
+        class BrokenModule:
+            @staticmethod
+            def collect_recap(conn_, where, params, apps):
+                raise RuntimeError('recap exploded')
+
+        with patch.object(usage_stats, '_load_recap', return_value=BrokenModule):
+            broken = self.collect('today', recap=True)
+        self.assertEqual(broken['status'], 'ok')
+        self.assertEqual(broken['totals']['requests'], 2)
+        self.assertEqual(broken['recap']['status'], 'unavailable')
+        self.assertEqual(broken['recap']['reason'], 'recap_unavailable')
+        self.assertNotIn('exploded', json.dumps(broken))
+
+    def test_cli_recap_loads_sibling_module_under_isolated_python(self):
+        conn = self.make_db()
+        self.add_log(conn, datetime.now(), input_tokens=10, output_tokens=2, cost='0.01')
+        conn.commit()
+
+        # Run a copy of the collector next to a synthetic recap module so the
+        # test never touches a real usage_recap.py in the worktree.
+        app_dir = self.dir / 'app'
+        app_dir.mkdir()
+        script = app_dir / 'usage_stats.py'
+        shutil.copyfile(SCRIPT, script)
+        sibling = app_dir / 'usage_recap.py'
+        sibling.write_text(
+            'def collect_recap(conn, where, params, apps):\n'
+            '    rows = conn.execute("SELECT COUNT(*) FROM proxy_request_logs WHERE " '
+            '+ " AND ".join(where), params).fetchone()[0]\n'
+            '    return {"status": "ok", "count": rows, "apps": list(apps)}\n',
+            encoding='utf-8',
+        )
+        base = [sys.executable, '-I', '-B', '-X', 'utf8', str(script)]
+        proc = subprocess.run(
+            base + ['--window', 'today', '--db', str(self.db), '--app', 'claude', '--recap'],
+            capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data['status'], 'ok')
+        self.assertEqual(data['totals']['requests'], 1)
+        self.assertEqual(data['recap'], {'status': 'ok', 'count': 1, 'apps': ['claude']})
+
+        plain = subprocess.run(
+            base + ['--window', 'today', '--db', str(self.db)],
+            capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
+        )
+        plain_data = json.loads(plain.stdout)
+        self.assertNotIn('recap', plain_data)
+        self.assertNotEqual(plain_data['fingerprint'], data['fingerprint'])
+
+        fp_proc = subprocess.run(
+            base + ['--window', 'today', '--db', str(self.db), '--app', 'claude', '--recap',
+                    '--fingerprint', data['fingerprint']],
+            capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
+        )
+        self.assertEqual(json.loads(fp_proc.stdout),
+                         {'unchanged': True, 'fingerprint': data['fingerprint']})
+
+        sibling.write_text('def collect_recap(conn, where, params, apps):\n'
+                           '    raise RuntimeError("boom")\n', encoding='utf-8')
+        failing = subprocess.run(
+            base + ['--window', 'today', '--db', str(self.db), '--recap'],
+            capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
+        )
+        self.assertEqual(failing.returncode, 0, failing.stderr)
+        failing_data = json.loads(failing.stdout)
+        self.assertEqual(failing_data['status'], 'ok')
+        self.assertEqual(failing_data['totals']['requests'], 1)
+        self.assertEqual(failing_data['recap']['status'], 'unavailable')
+
+        sibling.write_text('raise ImportError("incomplete")\n', encoding='utf-8')
+        import_error = subprocess.run(
+            base + ['--window', 'today', '--db', str(self.db), '--recap'],
+            capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
+        )
+        self.assertEqual(import_error.returncode, 0, import_error.stderr)
+        self.assertEqual(json.loads(import_error.stdout)['status'], 'ok')
+        self.assertEqual(json.loads(import_error.stdout)['recap']['status'], 'unavailable')
+
+        # No sibling module at all: stats still succeed, recap degrades.
+        sibling.unlink()
+        no_recap = subprocess.run(
+            base + ['--window', 'today', '--db', str(self.db), '--recap'],
+            capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
+        )
+        self.assertEqual(no_recap.returncode, 0, no_recap.stderr)
+        no_recap_data = json.loads(no_recap.stdout)
+        self.assertEqual(no_recap_data['status'], 'ok')
+        self.assertEqual(no_recap_data['recap'],
+                         {'status': 'unavailable', 'reason': 'recap_unavailable'})
+
+    def test_cli_minute_window_and_end_now(self):
+        conn = self.make_db()
+        self.add_log(conn, datetime.now() - timedelta(minutes=2), input_tokens=10)
+        self.add_log(conn, datetime.now() - timedelta(hours=2), input_tokens=20)
+        self.add_log(conn, datetime.now() - timedelta(hours=25), input_tokens=40)
+        conn.commit()
+
+        base = [sys.executable, '-I', '-B', '-X', 'utf8', str(SCRIPT)]
+        proc = subprocess.run(
+            base + ['--window', '24h', '--db', str(self.db)],
+            capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data['status'], 'ok')
+        self.assertTrue(data['detail_only'])
+        self.assertEqual(data['totals']['requests'], 2)
+
+        start = (datetime.now() - timedelta(hours=3)).strftime('%Y-%m-%dT%H:%M')
+        proc_now = subprocess.run(
+            base + ['--window', 'custom', '--start', start, '--end', 'now', '--db', str(self.db)],
+            capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
+        )
+        self.assertEqual(proc_now.returncode, 0, proc_now.stderr)
+        now_data = json.loads(proc_now.stdout)
+        self.assertEqual(now_data['status'], 'ok')
+        self.assertTrue(now_data['detail_only'])
+        self.assertEqual(now_data['totals']['requests'], 2)
+
+        proc_bad = subprocess.run(
+            base + ['--window', 'custom', '--start', (date.today() + timedelta(days=1)).isoformat() + 'T13:00',
+                    '--end', 'now', '--db', str(self.db)],
+            capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
+        )
+        self.assertEqual(json.loads(proc_bad.stdout)['reason'], 'invalid_range')
 
 
 if __name__ == '__main__':

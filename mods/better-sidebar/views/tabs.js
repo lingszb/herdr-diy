@@ -79,15 +79,6 @@ const PANEL_ICON_WIDTH = 32;
 // empty, predates them, or was saved by the welcome screen from that list alone.
 const WELCOME_PANELS = ["files", "changes"];
 const DIY_PANELS = ["messages", "usage"];
-// Where Messages and Usage's Back buttons return to: the panel they were opened from.
-const PREVIOUS_KEYS = {
-  messages: "better-sidebar.messages.previous",
-  usage: "better-sidebar.usage.previous",
-};
-
-function returnPanel(value) {
-  return value === "files" || value === "changes" ? value : null;
-}
 
 function savedPanels() {
   try {
@@ -217,16 +208,6 @@ export class Tabs {
     run(e.delta.y > 0 ? "tab.prev" : "tab.next");
   }
 
-  // Only Files and Changes are remembered; a hidden panel leaves no previous.
-  // Switching between Messages and Usage carries the other's return target over
-  // so the two Back buttons can never bounce between each other.
-  rememberPrevious(now, from) {
-    const key = PREVIOUS_KEYS[now];
-    if (!key) return;
-    const previous = returnPanel(PREVIOUS_KEYS[from] ? shared(PREVIOUS_KEYS[from]) : from);
-    if (shared(key) !== previous) setShared(key, previous);
-  }
-
   // The first space follows the saved layout clicks. Only a space switch
   // restores a panel from the tab row's own store.
   syncPanel(space, panel, body, enabled, cx) {
@@ -237,8 +218,6 @@ export class Tabs {
       const switching = this.space !== undefined;
       this.space = space.id;
       this.pending = null;
-      // A restored panel belongs to the new space, not to the one left behind.
-      this.lastShown = null;
       const want = enabled.includes(stored) ? stored : null;
       if (switching && want !== now) {
         this.showPanel(want, cx);
@@ -247,11 +226,6 @@ export class Tabs {
     }
     if (this.pending && this.pending.want !== now) return;
     this.pending = null;
-    if (now !== this.lastShown) {
-      const from = this.lastShown;
-      this.lastShown = now;
-      this.rememberPrevious(now, from);
-    }
     // Keep choices for panels available in a different composition.
     if (now !== null || typeof stored !== "string" || enabled.includes(stored)) {
       this.savePanel(space.id, now);

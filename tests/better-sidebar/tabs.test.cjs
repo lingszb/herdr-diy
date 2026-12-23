@@ -179,9 +179,6 @@ test("the DIY panel buttons stay when the welcome list only knows files and chan
   assert.ok(find(legacy, "panel-usage"));
 });
 
-const MESSAGES_PREV = "better-sidebar.messages.previous";
-const USAGE_PREV = "better-sidebar.usage.previous";
-
 function panelHarness(active = "files", hidden = false) {
   const h = harness();
   h.mod.init({}, cx);
@@ -199,97 +196,15 @@ function clickPanel(h, id) {
   find(tree, `panel-${id}`).handlers.click({}, cx);
 }
 
-test("Back from Usage and Messages returns to the Files or Changes panel they were opened from", () => {
-  const h = panelHarness("files");
-  clickPanel(h, "usage");
-  h.show("usage");
-  assert.equal(h.live.shared[USAGE_PREV], "files");
-  // Staying on the panel does not rewrite the return target.
-  h.show("usage");
-  assert.equal(h.live.shared[USAGE_PREV], "files");
-
-  // Leaving and entering from Changes updates the target.
-  h.show("changes");
-  clickPanel(h, "messages");
-  h.show("messages");
-  assert.equal(h.live.shared[MESSAGES_PREV], "changes");
-
-  // Leaving again and entering from Files updates it too.
-  h.show("files");
-  clickPanel(h, "messages");
-  h.show("messages");
-  assert.equal(h.live.shared[MESSAGES_PREV], "files");
-});
-
-test("opening Usage or Messages while the panel is hidden leaves no previous panel", () => {
-  const h = panelHarness("files", true);
-  assert.equal(h.live.shared[USAGE_PREV], undefined);
-  clickPanel(h, "usage");
-  assert.equal(h.live.shared[USAGE_PREV], undefined, "wait for the layout to confirm the transition");
-  h.show("usage");
-  assert.equal(h.live.shared[USAGE_PREV], null);
-
-  // A stale active child under a hidden panel is still treated as hidden.
-  h.show("changes");
-  h.mod.render(cx);
-  h.show("usage", true);
-  h.mod.render(cx);
-  clickPanel(h, "usage");
-  h.show("usage");
-  assert.equal(h.live.shared[USAGE_PREV], null);
-
-  // Reopening from a hidden panel replaces an earlier Files return target.
-  const stale = panelHarness("files");
-  clickPanel(stale, "usage");
-  stale.show("usage");
-  assert.equal(stale.live.shared[USAGE_PREV], "files");
-  stale.show("usage", true);
-  stale.mod.render(cx);
-  clickPanel(stale, "usage");
-  stale.show("usage");
-  assert.equal(stale.live.shared[USAGE_PREV], null);
-});
-
-test("switching between Messages and Usage keeps the original return target and never cycles", () => {
-  const h = panelHarness("files");
-  clickPanel(h, "usage");
-  h.show("usage");
-  assert.equal(h.live.shared[USAGE_PREV], "files");
-
-  clickPanel(h, "messages");
-  h.show("messages");
-  assert.equal(h.live.shared[MESSAGES_PREV], "files", "inherits Usage's return target instead of pointing at Usage");
-  assert.notEqual(h.live.shared[MESSAGES_PREV], "usage");
-  assert.notEqual(h.live.shared[USAGE_PREV], "messages");
-
-  // Back from Messages goes to Files, and a later Back from Usage still goes to Files.
-  clickPanel(h, "usage");
-  h.show("usage");
-  assert.equal(h.live.shared[USAGE_PREV], "files");
-  assert.equal(h.live.shared[MESSAGES_PREV], "files");
-
-  // Starting at Changes with a null Usage target carries the null over.
-  const hidden = panelHarness("changes", true);
-  clickPanel(hidden, "usage");
-  hidden.show("usage");
-  assert.equal(hidden.live.shared[USAGE_PREV], null);
-  hidden.show("changes");
-  hidden.mod.render(cx);
-  clickPanel(hidden, "messages");
-  hidden.show("messages");
-  assert.equal(hidden.live.shared[MESSAGES_PREV], "changes");
-  hidden.show("usage");
-  assert.equal(hidden.live.shared[USAGE_PREV], "changes", "inherits Changes from Messages");
-  assert.notEqual(hidden.live.shared[USAGE_PREV], "messages");
-});
-
-test("a layout-driven switch between DIY panels updates previous without a stale value", () => {
-  const h = panelHarness("changes");
-  clickPanel(h, "messages");
-  h.show("messages");
-  assert.equal(h.live.shared[MESSAGES_PREV], "changes");
-  // Switching to Usage through layout (not a button) inherits Changes as well.
-  h.show("usage");
-  assert.equal(h.live.shared[USAGE_PREV], "changes");
-  assert.equal(h.live.shared[MESSAGES_PREV], "changes");
-});
+for (const id of ["usage", "messages"]) {
+  test(id + " toggles the panel on repeated clicks", () => {
+    const h = panelHarness("files", true);
+    clickPanel(h, id);
+    assert.equal(h.commands.at(-2).args.child, id);
+    assert.equal(h.commands.at(-1).name, "layout.show");
+    h.show(id);
+    clickPanel(h, id);
+    assert.equal(h.commands.at(-1).name, "layout.hide");
+    assert.equal(h.commands.at(-1).args.id, "panel");
+  });
+}

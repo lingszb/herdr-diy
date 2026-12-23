@@ -4,7 +4,7 @@
 
 ## 使用
 
-1. 点击左侧 Agents 标题旁的 **Messages** 打开右侧面板。**Back** 恢复上次的 Files、Changes 或隐藏状态。
+1. 点击顶部 **Messages** 打开右侧面板，再次点击同一图标即可收起。
 2. **Sources → codex / claude** 选择本机 JSONL 文件，可多选。Codex 通常在 `~/.codex/sessions`，Claude Code 通常在 `~/.claude/projects`。只选择你希望在当前窗口显示的会话。
 3. 要连同子线程一起加载，先选择单个 Codex 文件，再次打开 Sources 点击 **Load tree**，也可直接输入根线程 UUID。读取器使用 `~/.codex/state_5.sqlite` 的父子索引，缺失索引时仍可单选会话文件。**Clear** 只移除当前视图的来源，不删除文件或 DIY 记录。
 4. **Sources → Herdr** 手动选一个已连接的终端。读取最近 1,024 行，拼接自动折行，提取整行的 hc 消息标记，不滚动终端。没有时间戳的标记在末尾显示。再次读取同一地址会替换快照。

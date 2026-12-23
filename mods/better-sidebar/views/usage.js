@@ -5,12 +5,14 @@
 // Data comes from usage_stats.py through `exec`; this view never touches the
 // database or any auth file itself.
 import { div, svg } from "gpui-kit";
-import { Input, InputState, h_flex, v_flex } from "gpui-base";
-import { appHome, checking, exec, layout, run, setShared, shared, theme, window } from "herdr";
+import { Input, InputState, ScrollHandle, h_flex, v_flex } from "gpui-base";
+import { appHome, checking, exec, layout, setShared, shared, theme, window } from "herdr";
+import { renderActivity } from "./usage-charts.js";
 import { findNode } from "./find-node.js";
 
 const PERIODS = [
   { id: "today", label: "Today" },
+  { id: "24h", label: "24h" },
   { id: "7d", label: "7d" },
   { id: "14d", label: "14d" },
   { id: "30d", label: "30d" },
@@ -33,7 +35,7 @@ const TABS = [
   { id: "models", label: "Models" },
 ];
 const METRIC_LABEL = {
-  cost: "Cost · pricing-table estimate",
+  cost: "Cost",
   requests: "Requests",
   tokens: "Normalized tokens",
   hitRate: "Cache hit rate",
@@ -41,11 +43,7 @@ const METRIC_LABEL = {
 // Apps whose session import stores no cache writes: a 0 there means "not reported".
 const NO_CACHE_WRITE_APPS = new Set(["gemini", "grokbuild"]);
 const PARTIAL_CACHE_WRITE_APPS = new Set(["pi", "omp", "mcode", "kimi", "workbuddy", "codebuddy"]);
-const DAY_MS = 24 * 60 * 60 * 1000;
-const BAR_LIMIT = 30;
-const TREND_H = 48;
 const BUDGET_W = 120;
-const HEAT_WEEKS = 18;
 const TOKEN_BREAKDOWN = "All = Fresh input + Output + Cache write + Cache read; providers that report input inclusive of cache read are normalized first.";
 const HIT_RATE_HELP = "Cache read ÷ (Fresh input + Cache write + Cache read).";
 
@@ -273,20 +271,6 @@ export function hitRateOf(row) {
   return cacheable > 0 ? numberOf(row.cache_read_tokens) / cacheable : null;
 }
 
-export function metricValue(metric, row) {
-  if (metric === "cost") return numberOf(row.cost_usd);
-  if (metric === "requests") return numberOf(row.requests);
-  if (metric === "hitRate") return hitRateOf(row);
-  return realTokens(row);
-}
-
-function metricText(metric, value) {
-  if (value === null || value === undefined) return "—";
-  if (metric === "cost") return money(value, value !== 0 && Math.abs(value) < 0.01 ? 4 : 2);
-  if (metric === "hitRate") return hitPercent(value);
-  return compact(value);
-}
-
 function dayKey(d) {
   const pad = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -295,16 +279,6 @@ function dayKey(d) {
 function parseDay(text) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text ?? "");
   return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
-}
-
-// Window length in days; null for All (and for a custom range, which brings its own dates).
-function windowDays(period) {
-  return { today: 1, "7d": 7, "14d": 14, "30d": 30, all: null, custom: null }[period] ?? null;
-}
-
-// YYYY-MM-DD of a Date in local time.
-export function isoDay(d) {
-  return d instanceof Date && !Number.isNaN(d.getTime()) ? dayKey(d) : "";
 }
 
 function parseCalendarDay(text) {
@@ -340,86 +314,6 @@ function sameApps(a, b) {
   return left.length === right.length && left.every((value, i) => value === right[i]);
 }
 
-function sameRange(a, b) {
-  if (!a || !b) return !a && !b;
-  return a.start === b.start && a.end === b.end;
-}
-
-// A dense day series for the window: every calendar day from the start (or the
-// earliest day with data for All) through the end, missing days filled with zeros.
-export function daySeries(data, metricOf = "tokens") {
-  const byDay = new Map((Array.isArray(data?.daily) ? data.daily : []).map((d) => [d.date, d]));
-  const endText = data?.end_date || dayKey(new Date());
-  const days = windowDays(data?.window);
-  let startText = data?.start_date || null;
-  if (startText) {
-    // An All window up to the present: a year at most keeps the bars readable.
-  } else {
-    const first = [...byDay.keys()].sort()[0];
-    if (!first) return [];
-    const endDate = parseDay(endText) ?? parseDay(first);
-    const limit = new Date(endDate.getFullYear(), endDate.getMonth(), endDate.getDate() - 364);
-    startText = first < dayKey(limit) ? dayKey(limit) : first;
-  }
-  const start = parseDay(startText);
-  const end = parseDay(endText) ?? start;
-  if (!start || !end || start > end) return [];
-  const out = [];
-  for (let t = start.getTime(); t <= end.getTime() && out.length < 400; t += DAY_MS) {
-    const key = dayKey(new Date(t));
-    const stat = byDay.get(key);
-    out.push({ date: key, stat, value: stat ? metricValue(metricOf, stat) : 0 });
-  }
-  return out;
-}
-
-export function seriesFor(data, metric) {
-  return daySeries(data, metric);
-}
-
-// Quantile thresholds for the heatmap's four colour levels, like CC Switch's.
-export function heatThresholds(values) {
-  const sorted = values.filter((v) => v !== null && v !== undefined).sort((a, b) => a - b);
-  if (!sorted.length) return [Infinity, Infinity, Infinity];
-  const at = (q) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * q))];
-  return [at(0.25), at(0.5), at(0.75)];
-}
-
-export function heatLevel(value, thresholds) {
-  if (value === null || value === undefined) return 0;
-  if (value <= thresholds[0]) return 1;
-  if (value <= thresholds[1]) return 2;
-  if (value <= thresholds[2]) return 3;
-  return 4;
-}
-
-// GitHub-style calendar: columns are weeks (Monday first), the last column holds today.
-export function heatGrid(endText, states, weeks = HEAT_WEEKS) {
-  const end = parseDay(endText) || new Date();
-  const endDay = new Date(end.getFullYear(), end.getMonth(), end.getDate());
-  const weekday = (endDay.getDay() + 6) % 7; // Monday = 0
-  const lastMonday = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() - weekday);
-  const firstMonday = new Date(lastMonday.getFullYear(), lastMonday.getMonth(), lastMonday.getDate() - (weeks - 1) * 7);
-  const values = [];
-  for (let t = firstMonday.getTime(); t <= endDay.getTime(); t += DAY_MS) {
-    values.push(states.get(dayKey(new Date(t))));
-  }
-  const thresholds = heatThresholds(values);
-  const columns = [];
-  for (let w = 0; w < weeks; w++) {
-    const column = [];
-    for (let d = 0; d < 7; d++) {
-      const date = new Date(firstMonday.getFullYear(), firstMonday.getMonth(), firstMonday.getDate() + w * 7 + d);
-      if (date > endDay) break;
-      const key = dayKey(date);
-      const value = states.get(key);
-      column.push({ date: key, value, level: heatLevel(value, thresholds) });
-    }
-    columns.push(column);
-  }
-  return columns;
-}
-
 function appIcon(app, size, color) {
   const meta = APP_META[app];
   if (!meta?.icon) return null;
@@ -449,7 +343,7 @@ function section(t, title, children, id = null, trailing = null) {
   return v_flex().when(Boolean(id), (el) => el.id(id)).flex_none().p(10).rounded(8).gap(5)
     .bg(t.chrome).border_1().border_color(t.border)
     .child(h_flex().flex_none().items_center().gap(6)
-      .child(div().flex_1().min_w(0).text_size(11).font_medium().text_color(t.dim).child(title))
+      .child(div().flex_1().min_w(0).text_size(11).font_medium().text_color(t.foreground).child(title))
       .when(Boolean(trailing), (el) => el.child(trailing)))
     .children(children);
 }
@@ -472,21 +366,6 @@ function budgetRow(id, kind, label, limit, spend, t) {
         .h(4).w(fill).rounded(2).bg(ratio >= 1 ? t.blocked : t.accent))));
 }
 
-function hex(value, fallback = "#000000") {
-  return typeof value === "string" && /^#[0-9a-fA-F]{6}/.test(value) ? value.slice(0, 7) : fallback;
-}
-
-// Heat levels: the accent, lighter and lighter toward the panel background.
-export function heatColors(t) {
-  const a = hex(t.accent, "#4a9eff");
-  const bg = hex(t.background, "#1e1e1e");
-  const mix = (weight) => "#" + [1, 3, 5].map((i) =>
-    Math.round(parseInt(bg.slice(i, i + 2), 16) +
-      (parseInt(a.slice(i, i + 2), 16) - parseInt(bg.slice(i, i + 2), 16)) * weight)
-      .toString(16).padStart(2, "0")).join("");
-  return [null, mix(0.28), mix(0.48), mix(0.72), mix(1)];
-}
-
 function duration(ms) {
   const v = finiteOrNull(ms);
   if (v === null) return "—";
@@ -500,17 +379,17 @@ export class Usage {
     this.customStart = "";
     this.customEnd = "";
     this.dateOpen = false;
+    this.startTime = InputState.new({ placeholder: "HH:mm" });
+    this.endTime = InputState.new({ placeholder: "HH:mm" });
+    this.style = shared("better-sidebar.usage.chart") || "auto";
+    this.palette = shared("better-sidebar.usage.palette") || "accent";
+    this.expandedProject = null;
     this.dateDraftStart = InputState.new({ placeholder: "YYYY-MM-DD" });
     this.dateDraftEnd = InputState.new({ placeholder: "YYYY-MM-DD" });
-    const seeded = customRange(isoDay(new Date(Date.now() - 6 * DAY_MS)), isoDay(new Date()));
-    if (seeded) {
-      this.dateDraftStart.set_value(seeded.start);
-      this.dateDraftEnd.set_value(seeded.end);
-    }
     this.agentOpen = false;
     this.metric = "tokens";
     this.tab = "logs";
-    this.more = false;
+    this.more = shared("better-sidebar.usage.breakdown") === true;
     this.settingsOpen = false;
     this.data = null;
     this.fingerprint = null;
@@ -560,10 +439,17 @@ export class Usage {
     let start = "";
     let end = "";
     if (period === "custom") {
-      const picked = customRange(range?.start ?? this.customStart, range?.end ?? this.customEnd);
-      if (!picked) return false;
-      start = picked.start;
-      end = picked.end;
+      start = range?.start ?? this.customStart;
+      end = range?.end ?? this.customEnd;
+      const clock = /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d$/;
+      const now = new Date();
+      const until = end === "now" ? dayKey(now) + "T" + now.toTimeString().slice(0, 5) : end;
+      const timed = start.includes("T");
+      if (timed && (!clock.test(start) || !clock.test(until) || start > until ||
+        until > dayKey(now) + "T" + now.toTimeString().slice(0, 5))) return false;
+      const picked = customRange(start.slice(0, 10), until.slice(0, 10));
+      if (!picked || picked.start !== start.slice(0, 10) || picked.end !== until.slice(0, 10) ||
+          (!timed && (start !== picked.start || end !== picked.end))) return false;
     }
     if (period === this.period && start === this.customStart && end === this.customEnd) {
       if (this.dateOpen) { this.dateOpen = false; cx.notify(); }
@@ -620,7 +506,18 @@ export class Usage {
   }
 
   setTab(tab, cx) {
+    const changed = (tab === "recap") !== (this.tab === "recap");
     this.tab = tab;
+    if (changed) {
+      this.expandedProject = null;
+      this.projectLimit = 12;
+      this.sessionLimit = 10;
+    }
+    if (changed) {
+      this.generation++;
+      this.fingerprint = null;
+      if (tab === "recap" || this.busy) this.refresh(cx);
+    }
     cx.notify();
   }
 
@@ -644,9 +541,10 @@ export class Usage {
     const range = period === "custom" ? { start: this.customStart, end: this.customEnd } : null;
     const home = appHome();
     const matches = (d) => d && d.window === period &&
-      (period !== "custom" || (d.start_date === range.start && d.end_date === range.end)) &&
+      (period !== "custom" || (d.start_date === range.start.slice(0, 10) && (range.end === "now" || d.end_date === range.end.slice(0, 10)))) &&
       sameApps(d.app_filter ?? [], apps);
-    const previous = matches(this.data) && this.data.totals ? this.fingerprint : null;
+    const previous = matches(this.data) && this.data.totals && this.data.recap?.status !== "unavailable"
+      ? this.fingerprint : null;
     const args = [
       "-I", "-B", "-X", "utf8",
       home + "/mods/better-sidebar/usage_stats.py",
@@ -654,6 +552,7 @@ export class Usage {
     ];
     if (range) args.push("--start", range.start, "--end", range.end);
     for (const app of apps) args.push("--app", app);
+    if (this.tab === "recap") args.push("--recap");
     if (previous) args.push("--fingerprint", previous);
     cx.spawn(async (ctx) => {
       try {
@@ -689,42 +588,42 @@ export class Usage {
     });
   }
 
-  back() {
-    const prev = shared("better-sidebar.usage.previous");
-    run("layout.select", { stack: "panel-body", child: prev || "files" });
-    if (!prev) run("layout.hide", { id: "panel" });
-  }
-
   render() {
     const t = theme();
     const data = this.data;
     const box = v_flex().size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13)
       .on_mouse_down("left", (_e, cx) => {
         // A click anywhere else folds the dropdowns; their own triggers stop propagation.
-        if (!this.dateOpen && !this.agentOpen) return;
+        if (!this.dateOpen && !this.agentOpen && !this.settingsOpen) return;
+        this.settingsOpen = false;
         this.dateOpen = false;
         this.agentOpen = false;
         cx?.notify?.();
       });
 
     const since = agoText(this.checkedAt);
+    const statusColor = this.busy ? t.accent : data?.status === "ok" ? (t.ansi2 || t.accent) : t.dim;
     const box_h = v_flex().flex_none().p(12).gap(8).border_b(1).border_color(t.border);
     box_h.child(h_flex().flex_none().items_center().gap(6)
+      .child(svg("mods/better-sidebar/icons/usage.svg").size(16).flex_none().text_color(t.accent))
       .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(15).child("Usage"))
-      .child(div().id("usage-synced").flex_none().text_size(11).text_color(t.dim)
+      .child(div().size(6).rounded_full().flex_none().bg(statusColor))
+      .child(div().id("usage-synced").flex_none().text_size(11).text_color(t.muted)
         .child(this.busy ? "Syncing…" : since ? `Synced ${since}` : "Not synced yet"))
       .child(button("usage-refresh", this.busy ? "…" : "↻", t, (cx) => this.refresh(cx), false, this.busy)
         .tooltip(this.refreshMs > 0 ? `Refresh now · auto ${refreshLabel(this.refreshMs).toLowerCase()}` : "Refresh now"))
-      .child(button("usage-settings", "⚙", t, (cx) => { this.settingsOpen = !this.settingsOpen; cx.notify(); }, this.settingsOpen))
-        .tooltip("Sync settings")
-      .child(button("usage-back", "Back", t, () => this.back())));
-    if (this.settingsOpen) box_h.child(this.renderSyncSettings(t));
+      .child(button("usage-settings", "⚙", t, (cx) => {
+        this.settingsOpen = !this.settingsOpen;
+        this.dateOpen = this.agentOpen = false;
+        cx.notify();
+      }, this.settingsOpen).on_mouse_down("left", (_, cx) => cx.stop_propagation()).tooltip("Usage settings")));
     box_h.child(this.renderRangeRow(t, data));
+    if (this.period === "custom") box_h.child(div().truncate().tooltip(this.rangeLabel())
+      .text_size(10).text_color(t.muted).child(this.rangeLabel()));
     box.child(box_h);
-
     const content = v_flex().id("usage-content").flex_1().min_h(0).overflow_y_scrollbar().p(12).gap(10);
     if (!data) {
-      content.child(div().id("usage-loading").text_color(t.dim).child("Loading usage…"));
+      content.child(div().id("usage-loading").text_color(t.muted).child("Loading usage…"));
     } else if (data.status === "unavailable") {
       content.child(this.renderUnavailable(data, t));
     } else if (data.status === "degraded") {
@@ -733,29 +632,66 @@ export class Usage {
     } else {
       content.child(this.renderDashboard(data, t));
     }
-    box.child(content);
+    const body = v_flex().relative().flex_1().min_h(0).child(content);
+    if (this.dateOpen || this.agentOpen || this.settingsOpen) {
+      const menu = this.dateOpen ? this.renderDateMenu(t)
+        : this.agentOpen ? this.renderAgentMenu(t) : this.renderSyncSettings(t);
+      body.child(v_flex().absolute().inset_0().px(10)
+        .on_scroll_wheel((_, cx) => cx.stop_propagation())
+        .child(div().id("usage-dismiss").absolute().inset_0().on_mouse_down("left", (_, cx) => {
+          cx.stop_propagation();
+          this.settingsOpen = this.dateOpen = this.agentOpen = false;
+          cx.notify();
+        }))
+        .child(v_flex().id("usage-popover").min_h(0).max_h(this.dateOpen ? 366 : this.agentOpen ? 252 : 239)
+          .overflow_y_scrollbar().p(8).rounded(8).gap(4).border_1().border_color(t.border).bg(t.popover)
+          .on_mouse_down("left", (_, cx) => cx.stop_propagation()).child(menu)));
+    }
+    box.child(body);
     return box;
   }
 
   renderSyncSettings(t) {
-    const row = (item) => button("usage-refresh-" + (item.ms || "manual"), item.label, t,
+    const row = (item) => button("usage-refresh-" + (item.ms || "manual"), item.ms ? item.ms / 1000 + "s" : "Manual", t,
       (cx) => this.setRefreshMs(item.ms, cx), item.ms === this.refreshMs);
-    return v_flex().id("usage-sync-settings").flex_none().p(8).rounded(7).gap(4)
-      .bg(t.chrome).border_1().border_color(t.border)
-      .child(div().text_size(11).text_color(t.dim).child("Auto-sync while Usage is visible"))
+    const choice = (key, values, selected, change) => h_flex().flex_none().flex_wrap().gap(3)
+      .children(values.map(value => button("usage-" + key + "-" + value, value[0].toUpperCase() + value.slice(1), t, cx => {
+        change(value);
+        setShared("better-sidebar.usage." + key, value);
+        cx.notify();
+      }, value === selected)
+        .when(key === "palette", el => el.border_b(2).border_color(
+          value === "green" ? (t.ansi2 || t.accent) : value === "amber" ? (t.ansi3 || t.accent) : t.accent))));
+    return v_flex().id("usage-sync-settings").flex_none().p(4).gap(6)
+      .child(div().text_size(11).text_color(t.muted).child("Auto-sync while Usage is visible"))
       .child(h_flex().flex_none().flex_wrap().gap(4).items_center()
-        .children(REFRESH_OPTIONS.map(row)));
+        .children(REFRESH_OPTIONS.map(row)))
+      .child(div().text_size(11).text_color(t.muted).child("Activity chart"))
+      .child(choice("chart", ["auto", "calendar", "dots", "bars"], this.style, value => { this.style = value; }))
+      .child(div().text_size(11).text_color(t.muted).child("Chart color"))
+      .child(choice("palette", ["accent", "green", "amber"], this.palette, value => { this.palette = value; }))
+      .child(button("usage-breakdown-setting", (this.more ? "✓ " : "") + "Token breakdown", t,
+        cx => this.toggleBreakdown(cx), this.more));
+  }
+
+  toggleBreakdown(cx) {
+    this.more = !this.more;
+    setShared("better-sidebar.usage.breakdown", this.more);
+    cx.notify();
   }
 
   rangeLabel() {
-    if (this.period === "custom") return `${this.customStart} → ${this.customEnd}`;
+    if (this.period === "custom") return this.customStart.replace("T", " ") + " → " + this.customEnd.replace("T", " ");
     return PERIOD_LABEL[this.period] || this.period;
   }
 
   renderRangeRow(t, data) {
     return h_flex().id("usage-range-row").flex_none().gap(6).items_center().flex_wrap()
       .child(this.renderDateDropdown(t))
-      .child(this.renderAgentDropdown(t, data));
+      .child(this.renderAgentDropdown(t, data))
+      .child(button("usage-recap", this.tab === "recap" ? "Overview" : "Recap", t,
+        cx => this.setTab(this.tab === "recap" ? "logs" : "recap", cx), this.tab === "recap")
+        .h(28).flex().items_center().rounded(6).border_1().border_color(t.border).tooltip("Review projects and sessions from local request logs"));
   }
 
   // Date range dropdown: presets plus a custom start/end pair (inclusive local dates).
@@ -770,41 +706,111 @@ export class Usage {
       .on_click((_e, cx) => {
         cx?.stop_propagation?.();
         this.dateOpen = !this.dateOpen;
+        this.settingsOpen = false;
+        if (this.dateOpen) this.editRange();
         this.agentOpen = false;
         cx?.notify?.();
       })
-      .child(div().text_size(12).text_color(t.foreground).child(this.rangeLabel()))
-      .child(div().text_size(10).text_color(t.dim).child(open ? "▴" : "▾"));
-    wrap.child(trigger);
-    if (!open) return wrap;
-    const menu = v_flex().id("usage-date-menu").flex_none().mt(4).p(6).gap(2).rounded(8)
-      .bg(t.popover).border_1().border_color(t.border).w(220)
-      .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.());
-    for (const p of PERIODS) {
-      const on = p.id === this.period;
-      menu.child(h_flex().id("usage-window-" + p.id).flex_none().h(26).px(7).rounded(5).gap(6).items_center()
-        .bg(on ? t.accent + "18" : t.chrome).cursor_pointer().hover((s) => s.bg(t.hover))
-        .accessibility_label(`Time range ${p.label}`)
-        .on_click((_e, cx) => { cx?.stop_propagation?.(); this.setPeriod(p.id, cx); })
-        .child(div().w(12).flex_none().text_size(11).text_color(t.accent).child(on ? "✓" : ""))
-        .child(div().text_size(12).text_color(on ? t.foreground : t.muted).child(p.label)));
+      .child(div().text_size(12).text_color(t.foreground).child(this.period === "custom" ? "Custom" : this.rangeLabel()))
+      .child(div().text_size(10).text_color(t.muted).child(open ? "▴" : "▾"));
+    return wrap.child(trigger);
+  }
+
+  editRange() {
+    const now = new Date();
+    const start = this.customStart || this.data?.start_date || dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6));
+    const end = this.customEnd || dayKey(now);
+    this.dateDraftStart.set_value(start.slice(0, 10));
+    this.dateDraftEnd.set_value(end === "now" ? dayKey(now) : end.slice(0, 10));
+    this.startTime.set_value(start.slice(11) || "00:00");
+    this.endTime.set_value(end.slice(11) || now.toTimeString().slice(0, 5));
+    this.timed = start.includes("T");
+    this.follow = end === "now";
+    this.editingEnd = false;
+    this.month = parseDay(start.slice(0, 10));
+    this.rangeError = "";
+  }
+
+  calendar(t) {
+    const today = dayKey(new Date());
+    const y = this.month.getFullYear(), m = this.month.getMonth();
+    const move = (delta, cx) => { this.month = new Date(y, m + delta, 1); cx.notify(); };
+    const first = new Date(y, m, 1).getDay();
+    const a = this.dateDraftStart.value(), b = this.follow ? today : this.dateDraftEnd.value();
+    const grid = v_flex().gap(2).flex_none().id("usage-calendar");
+    grid.child(h_flex().flex_none().items_center()
+      .child(button("usage-month-prev", "‹", t, cx => move(-1, cx)))
+      .child(div().flex_1().text_center().text_size(12).child(dayKey(this.month).slice(0, 7)))
+      .child(button("usage-month-next", "›", t, cx => move(1, cx), false, dayKey(new Date(y, m + 1, 1)) > today)));
+    grid.child(h_flex().flex_none().children(["Su","Mo","Tu","We","Th","Fr","Sa"].map(
+      day => div().flex_1().text_center().text_size(10).text_color(t.muted).child(day))));
+    for (let week = 0; week < 6; week++) {
+      const row = h_flex().flex_none().gap(2);
+      for (let i = 0; i < 7; i++) {
+        const d = new Date(y, m, week * 7 + i - first + 1);
+        const key = dayKey(d), edge = key === a || key === b;
+        row.child(div().id("usage-day-" + key).flex_1().h(21).rounded(4).text_center().text_size(11)
+          .bg(edge ? t.accent + "24" : key > a && key < b ? t.accent + "0e" : t.popover)
+          .text_color(key > today || d.getMonth() !== m ? t.dim : edge ? t.accent : t.foreground)
+          .accessibility_label(key)
+          .when(key <= today, el => el.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_, cx) => {
+            if (this.editingEnd) {
+              this.follow = false;
+              this.dateDraftEnd.set_value(key);
+            } else {
+              this.dateDraftStart.set_value(key);
+              if (key > b) this.dateDraftEnd.set_value(key);
+            }
+            this.editingEnd = !this.editingEnd;
+            this.rangeError = "";
+            cx.notify();
+          })).child(String(d.getDate())));
+      }
+      grid.child(row);
     }
-    const picked = customRange(this.dateDraftStart.value(), this.dateDraftEnd.value());
-    const customForm = v_flex().id("usage-custom-range").flex_none().pt(4).mt(2).gap(4).border_t(1).border_color(t.border)
-      .child(div().text_size(10).text_color(t.dim).child("Custom range · YYYY-MM-DD · inclusive"))
-      .child(h_flex().flex_none().gap(4).items_center()
-        .child(this.dateInput("usage-date-start", this.dateDraftStart, t))
-        .child(div().text_size(11).text_color(t.dim).child("→"))
-        .child(this.dateInput("usage-date-end", this.dateDraftEnd, t)))
-      .child(h_flex().flex_none().gap(4).items_center()
-        .child(button("usage-date-apply", "Apply", t, (cx) => {
-          if (!this.setPeriod("custom", cx, { start: this.dateDraftStart.value(), end: this.dateDraftEnd.value() })) cx?.notify?.();
-        }, this.period === "custom", !picked))
-        .when(!picked, (el) => el.child(div().text_size(10).text_color(t.blocked).child("Start must be on or before end."))))
-      .when(Boolean(picked), (el) => el.child(div().text_size(10).text_color(t.dim).child(
-        `${picked.start} → ${picked.end} · ${Math.round((parseDay(picked.end) - parseDay(picked.start)) / DAY_MS) + 1} day(s)`)));
-    menu.child(customForm);
-    return wrap.child(menu);
+    return grid;
+  }
+
+  renderDateMenu(t) {
+    const menu = v_flex().id("usage-date-menu").flex_none().gap(5);
+    menu.child(h_flex().flex_none().flex_wrap().gap(3).children(PERIODS.map(p =>
+      button("usage-window-" + p.id, p.label, t, cx => this.setPeriod(p.id, cx), this.period === p.id))));
+    for (const end of [false, true]) {
+      const date = end ? this.dateDraftEnd : this.dateDraftStart;
+      const id = end ? "usage-date-end" : "usage-date-start";
+      const locked = end && this.timed && this.follow;
+      menu.child(h_flex().flex_none().items_center().gap(4)
+        .child(button(id + "-pick", end ? "End" : "Start", t, cx => {
+          this.editingEnd = end;
+          this.month = parseCalendarDay(date.value()) || new Date();
+          cx.notify();
+        }, this.editingEnd === end))
+        .when(locked, el => el.child(div().text_size(12).text_color(t.accent).child("Now")))
+        .when(!locked, el => el.child(this.dateInput(id, date, t)))
+        .when(!locked && this.timed, el => el.child(div().w(69).flex_none().flex().child(
+          this.dateInput(id + "-time", end ? this.endTime : this.startTime, t)))));
+    }
+    menu.child(h_flex().flex_none().gap(4).flex_wrap()
+      .child(button("usage-time", this.timed ? "✓ Time" : "+ Time", t, cx => {
+        this.timed = !this.timed;
+        this.follow = false;
+        cx.notify();
+      }, this.timed))
+      .when(this.timed, el => el.child(button("usage-now", this.follow ? "✓ Follow now" : "Follow now", t,
+        cx => { this.follow = !this.follow; cx.notify(); }, this.follow))));
+    menu.child(this.calendar(t));
+    if (this.rangeError) menu.child(div().text_size(11).text_color(t.blocked).child(this.rangeError));
+    menu.child(h_flex().flex_none().gap(5).justify_end()
+      .child(button("usage-date-cancel", "Cancel", t, cx => { this.dateOpen = false; cx.notify(); }))
+      .child(button("usage-date-apply", "Apply", t, cx => {
+        const start = this.dateDraftStart.value() + (this.timed ? "T" + this.startTime.value() : "");
+        const end = this.follow ? "now" : this.dateDraftEnd.value() + (this.timed ? "T" + this.endTime.value() : "");
+        if (!this.setPeriod("custom", cx, { start, end })) {
+          this.rangeError = "Check dates and HH:mm times (up to 366 days).";
+          cx.notify();
+        }
+      }, true)));
+    return menu;
   }
 
   dateInput(id, state, t) {
@@ -817,30 +823,35 @@ export class Usage {
   renderAgentDropdown(t, data) {
     const open = this.agentOpen;
     const picked = this.apps;
-    const allApps = open ? this.menuApps : null;
     const label = picked.length === 0 ? "All agents"
-      : picked.length <= 2 ? picked.map((a) => appName(a)).join(", ")
+      : picked.length === 1 ? appName(picked[0])
       : `${picked.length} agents`;
-    const wrap = v_flex().id("usage-agent-wrap").flex_none().gap(0).items_start();
-    const trigger = h_flex().id("usage-agent-trigger").flex_none().h(28).px(9).gap(6).rounded(6).items_center()
+    const wrap = v_flex().id("usage-agent-wrap").flex_1().min_w(0).gap(0).items_start();
+    const trigger = h_flex().id("usage-agent-trigger").w_full().min_w(0).h(28).px(9).gap(6).rounded(6).items_center()
       .bg(open ? t.hover : t.chrome).border_1().border_color(t.border).cursor_pointer()
-      .accessibility_label("Agents: " + label).tooltip(label)
+      .accessibility_label("Agents: " + label).tooltip(picked.map(appName).join(", ") || label)
       .hover((s) => s.bg(t.hover))
       .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
       .on_click((_e, cx) => {
         cx?.stop_propagation?.();
         this.agentOpen = !this.agentOpen;
-        if (this.agentOpen) this.menuApps = agentOptions(data, picked);
+        this.settingsOpen = false;
+        if (this.agentOpen) {
+          this.menuApps = agentOptions(data, picked);
+          this.menuScroll = ScrollHandle.new();
+        }
         this.dateOpen = false;
         cx?.notify?.();
       })
-      .children(picked.slice(0, 3).map((app) => div().flex_none().child(appGlyph(app, 14, t))))
-      .child(div().text_size(12).text_color(t.foreground).child(label))
-      .child(div().text_size(10).text_color(t.dim).child(open ? "▴" : "▾"));
-    wrap.child(trigger);
-    if (!open) return wrap;
-    const menu = v_flex().id("usage-agent-menu").flex_none().mt(4).p(6).gap(2).rounded(8)
-      .bg(t.popover).border_1().border_color(t.border).w(220)
+      .children(picked.slice(0, 2).map((app) => div().flex_none().child(appGlyph(app, 14, t))))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(label))
+      .child(div().text_size(10).text_color(t.muted).child(open ? "▴" : "▾"));
+    return wrap.child(trigger);
+  }
+
+  renderAgentMenu(t) {
+    const picked = this.apps, allApps = this.menuApps;
+    const menu = v_flex().id("usage-agent-menu").flex_none().gap(3).w_full()
       .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.());
     menu.child(h_flex().id("usage-agent-all").flex_none().h(26).px(7).rounded(5).gap(6).items_center()
       .bg(picked.length === 0 ? t.accent + "18" : t.chrome).cursor_pointer().hover((s) => s.bg(t.hover))
@@ -849,7 +860,7 @@ export class Usage {
       .child(div().w(12).flex_none().text_size(11).text_color(t.accent).child(picked.length === 0 ? "✓" : ""))
       .child(div().text_size(12).text_color(picked.length === 0 ? t.foreground : t.muted).child("All agents")));
     const list = v_flex().id("usage-agent-list").flex_none().gap(1)
-      .when(allApps.length > 12, (el) => el.max_h(230).overflow_y_scrollbar());
+      .h(Math.min(168, allApps.length * 27)).overflow_y_scrollbar().track_scroll(this.menuScroll);
     for (const app of allApps) {
       const on = picked.includes(app);
       list.child(h_flex().id("usage-agent-option-" + app).flex_none().h(26).px(7).rounded(5).gap(6).items_center()
@@ -859,13 +870,13 @@ export class Usage {
         .child(div().w(12).flex_none().text_size(11).text_color(t.accent).child(on ? "✓" : ""))
         .child(appGlyph(app, 15, t))
         .child(div().flex_1().min_w(0).truncate().text_size(12).child(appName(app)))
-        .child(div().flex_none().text_size(10).text_color(t.dim).child(app)));
+        .child(div().flex_none().text_size(10).text_color(t.muted).child(app)));
     }
     menu.child(list);
     menu.child(h_flex().flex_none().gap(4).pt(2).mt(2).border_t(1).border_color(t.border)
       .child(button("usage-agent-clear", "Clear", t, (cx) => { this.setApps([], cx, true); }))
       .child(button("usage-agent-close", "Done", t, (cx) => { this.agentOpen = false; cx?.notify?.(); })));
-    return wrap.child(menu);
+    return menu;
   }
 
   renderUnavailable(data, t) {
@@ -873,7 +884,7 @@ export class Usage {
       .bg(t.chrome).border_1().border_color(t.border)
       .child(div().font_semibold().text_color(t.blocked).child("Usage unavailable"))
       .child(div().text_size(12).text_color(t.muted).child(unavailableMessage(data.reason)))
-      .child(div().text_size(10).text_color(t.dim).child("Reason: " + (data.reason || "unknown")));
+      .child(div().text_size(10).text_color(t.muted).child("Reason: " + (data.reason || "unknown")));
   }
 
   renderDegraded(data, t) {
@@ -883,7 +894,7 @@ export class Usage {
       .bg(t.chrome).border_1().border_color(t.border)
       .child(div().font_semibold().text_color(t.blocked).child("Usage degraded"))
       .child(div().text_size(12).text_color(t.muted).child(degradedMessage(data) + warnings))
-      .child(div().text_size(10).text_color(t.dim).child("Reason: " + (data.reason || "unknown")));
+      .child(div().text_size(10).text_color(t.muted).child("Reason: " + (data.reason || "unknown")));
   }
 
   renderDashboard(data, t) {
@@ -900,16 +911,21 @@ export class Usage {
           "Input tokens are normalized before summing.")));
     }
 
+    if (data.detail_only) dash.child(div().text_size(11).text_color(t.muted).child("Timed range · retained request logs only"));
     dash.child(this.renderHero(data, t));
+    if (this.tab === "recap") {
+      dash.child(this.renderRecap(data, t));
+      return dash;
+    }
     dash.child(this.renderApps(data, t));
-    if (data.window === "all") dash.child(this.renderHeatmap(data, t));
-    else dash.child(this.renderTrend(data, t));
+    const style = this.style === "auto" ? (data.window === "all" ? "calendar" : "bars") : this.style;
+    dash.child(renderActivity(data, this.metric, t, style, this.palette));
     dash.child(this.renderDetails(data, t));
     const providers = this.renderProviders(data, t);
     if (providers) dash.child(providers);
 
     const sources = data.sources || {};
-    dash.child(div().text_size(10).text_color(t.dim).child(
+    dash.child(div().text_size(10).text_color(t.muted).child(
       `Pricing-table cost estimate · Sources: rollups ${num(sources.rollup_days)} day(s) · logs ${num(sources.log_days)} day(s)` +
       (numberOf(sources.overlap_days_excluded) ? ` · overlap excluded ${num(sources.overlap_days_excluded)}` : "") +
       (data.start_date ? ` · ${data.start_date} → ${data.end_date}` : ` · up to ${data.end_date || ""}`)));
@@ -928,8 +944,8 @@ export class Usage {
     const cacheWrite = cacheWriteState(apps);
     const rate = hitRateOf(totals);
     const cells = [
-      ["usage-kpi-cost", "Cost · pricing-table estimate", empty ? dash : money(totals.cost_usd, 2), "cost",
-        `Full cost ${money(totals.cost_usd, 6)} · Zero-cost requests: ${num(totals.zero_cost_requests)}`],
+      ["usage-kpi-cost", "Cost", empty ? dash : money(totals.cost_usd, 2), "cost",
+        `Pricing-table estimate · Full cost ${money(totals.cost_usd, 6)} · Zero-cost requests: ${num(totals.zero_cost_requests)}`],
       ["usage-kpi-requests", "Requests", empty ? dash : num(requests), "requests",
         `Non-200: ${num(totals.non_200_requests)} (${hitPercent(totals.non_200_ratio)})`],
       ["usage-kpi-tokens", "Normalized tokens", empty ? dash : compact(realTokens(totals)), "tokens",
@@ -938,29 +954,37 @@ export class Usage {
       ["usage-kpi-cache", "Cache hit rate", empty || rate === null ? dash : hitPercent(rate), "hitRate",
         `${hitPercent(rate ?? 0)} = ${HIT_RATE_HELP}`],
     ];
-    const strip = h_flex().flex_none().gap(8).items_center().children(cells.map(([id, label, value, metric, tip]) => {
+    const grid = items => {
+      const row = children => h_flex().flex_none().gap(8).children(children);
+      return this.narrow ? v_flex().flex_none().gap(6).child(row(items.slice(0, 2))).child(row(items.slice(2)))
+        : row(items);
+    };
+    const strip = grid(cells.map(([id, label, value, metric, tip]) => {
       const on = this.metric === metric;
-      return v_flex().id(id).flex_1().min_w(0).p(9).rounded(8).gap(2)
-        .bg(t.chrome).border_1().border_color(on ? t.accent : t.border)
+      return v_flex().id(id).flex_1().min_w(0).h(70).justify_between().p(7).rounded(8).gap(2)
+        .bg(on ? t.accent + "10" : t.chrome).border_1().border_color(on ? t.accent : t.border)
         .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(tip)
         .on_click((_e, cx) => { cx.stop_propagation(); this.setMetric(metric, cx); })
-        .child(div().text_size(10).text_color(t.dim).child(label))
-        .child(div().text_size(16).font_semibold().text_color(on ? t.foreground : t.muted).child(value));
+        .child(div().text_size(10).font_medium().text_color(on ? t.accent : t.muted).child(label))
+        .child(div().truncate().text_size(value.length > 7 ? 12 : 15).font_semibold().text_color(t.foreground).child(value));
     }));
-    const sub = this.more ? h_flex().id("usage-kpi-more").flex_none().gap(8).items_center()
-      .children([
+    const sub = this.more ? grid([
         ["Fresh input", compact(totals.uncached_input_tokens)],
         ["Output", compact(totals.output_tokens)],
         ["Cache write", cacheWrite === "na" ? "N/A" : compact(totals.cache_creation_tokens)],
         ["Cache read", compact(totals.cache_read_tokens)],
-      ].map(([label, value], i) => v_flex().id("usage-kpi-more-" + i).flex_1().min_w(0).p(7).rounded(6).gap(2)
+      ].map(([label, value], i) => v_flex().id("usage-kpi-more-" + i).flex_1().min_w(0).h(62).justify_between().p(7).rounded(6).gap(2)
         .bg(t.background).border_1().border_color(t.border)
-        .child(div().text_size(10).text_color(t.dim).child(label))
-        .child(div().text_size(13).text_color(cacheWrite === "na" && i === 2 ? t.dim : t.foreground).child(value)))) : null;
-    return v_flex().id("usage-hero").flex_none().gap(6).child(strip).when(Boolean(sub), (el) => el.child(sub))
+        .child(div().text_size(10).text_color(t.muted).child(label))
+        .child(div().text_size(13).text_color(cacheWrite === "na" && i === 2 ? t.dim : t.foreground).child(value)))).id("usage-kpi-more") : null;
+    return v_flex().id("usage-hero").flex_none().gap(6)
+      .on_size_change(({ width }, cx) => {
+        const narrow = width < 316 || (width < 420 && cells.some(cell => cell[2].length > 7));
+        if (this.narrow !== narrow) { this.narrow = narrow; cx.notify(); }
+      }).child(strip).when(Boolean(sub), (el) => el.child(sub))
       .child(h_flex().flex_none().justify_center()
         .child(button("usage-kpi-toggle", this.more ? "Show less ⌃" : "Token breakdown ⌄", t,
-          (cx) => { this.more = !this.more; cx.notify(); })));
+          (cx) => { this.toggleBreakdown(cx); })));
   }
 
   renderApps(data, t) {
@@ -973,60 +997,86 @@ export class Usage {
           [`${num(a.requests)} req`, `${compact(realTokens(a))} tok`, money(a.cost_usd)], t,
           appGlyph(app, 14, t));
       })
-      : [div().text_size(11).text_color(t.dim).child("No usage in this window.")], "usage-section-apps");
+      : [div().text_size(11).text_color(t.muted).child("No usage in this window.")], "usage-section-apps");
   }
 
-  renderTrend(data, t) {
-    const series = seriesFor(data, this.metric);
-    const title = `${METRIC_LABEL[this.metric]} · daily`;
-    if (!series.length || series.every((p) => !numberOf(p.value))) {
-      return section(t, title, [
-        div().text_size(11).text_color(t.dim).child("No data in this window."),
-      ], "usage-section-trend");
+  renderRecap(data, t) {
+    const recap = data.recap;
+    const box = v_flex().id("usage-projects").flex_none().gap(7);
+    const note = text => div().text_size(11).text_color(t.muted).child(text);
+    const totals = row => [num(row.requests) + " req", compact(row.tokens) + " tok", money(row.cost_usd)].join(" · ");
+    const stamp = seconds => {
+      if (!seconds) return "—";
+      const d = new Date(seconds * 1000);
+      return dayKey(d) + " " + d.toTimeString().slice(0, 5);
+    };
+    const quantity = (n, label) => num(n) + " " + label + (n === 1 ? "" : "s");
+    const days = (data.daily || []).filter(day => day.requests > 0);
+    const peak = days.reduce((best, d) => !best || d.requests >= best.requests ? d : best, null);
+    box.child(h_flex().items_center().flex_none().gap(6)
+      .child(div().w(3).h(14).rounded(2).bg(t.accent))
+      .child(div().text_size(14).font_semibold().child("Development recap")));
+    if (peak) box.child(note(quantity(days.length, "active day") + " · Peak " + peak.date + " · " + quantity(peak.requests, "request")));
+    if (!Array.isArray(recap?.projects)) {
+      return box.child(note(this.busy ? "Matching local sessions…" : "Project metadata unavailable."));
     }
-    const bars = data.window === "all" ? series.slice(-BAR_LIMIT) : series;
-    const values = bars.map((b) => b.value === null ? 0 : b.value);
-    const max = Math.max(1e-9, ...values);
-    const chart = h_flex().id("usage-trend").flex_none().h(TREND_H + 10).gap(2).items_end()
-      .children(bars.map((d, i) => {
-        const v = numberOf(d.value);
-        const height = Math.max(2, Math.round(v / max * TREND_H));
-        const tip = d.stat
-          ? `${d.date} · ${METRIC_LABEL[this.metric]} ${metricText(this.metric, d.value)} · ${num(d.stat.requests)} req · ${compact(realTokens(d.stat))} tok · ${money(d.stat.cost_usd)}`
-          : `${d.date} · no usage`;
-        return v_flex().id("usage-bar-" + d.date).flex_1().min_w(0).h_full().justify_end()
-          .when(i === bars.length - 1, (el) => el.child(div().flex_none().text_size(9).text_color(t.dim).child(
-            [data.window === "custom" || data.window === "today" ? d.date.slice(5) : "now"].filter(Boolean).join(" "))))
-          .child(div().h(height).w_full().rounded(2).tooltip(tip)
-            .bg(d.stat?.source === "rollup" ? t.accent + "99" : t.accent)
-            .when(!d.stat || v === 0, (el) => el.bg(t.border)));
-      }));
-    return section(t, title, [
-      chart,
-      h_flex().flex_none().justify_between().text_size(10).text_color(t.dim)
-        .child(bars[0].date).child(bars[bars.length - 1].date),
-    ], "usage-section-trend");
-  }
-
-  // All-range view: GitHub-style calendar of days, coloured by the selected metric.
-  renderHeatmap(data, t) {
-    const series = seriesFor(data, this.metric);
-    const states = new Map(series.map((p) => [p.date, p.value]));
-    const columns = heatGrid(data.end_date, states);
-    const colors = heatColors(t);
-    const grid = h_flex().id("usage-heatmap").flex_none().gap(3).items_start()
-      .children(columns.map((column, w) => v_flex().flex_none().gap(3)
-        .children(column.map((cell) => div().id("usage-heat-" + cell.date).size(11).rounded(2)
-          .when(cell.level === 0, (el) => el.bg(t.border))
-          .when(cell.level > 0, (el) => el.bg(colors[cell.level]))
-          .tooltip(`${cell.date} · ${METRIC_LABEL[this.metric]} ${metricText(this.metric, cell.value)}`)))));
-    const range = h_flex().id("usage-heat-range").flex_none().justify_between().text_size(10).text_color(t.dim)
-      .child(columns[0]?.[0]?.date || "").child(data.end_date || "");
-    const legend = h_flex().flex_none().gap(3).items_center().text_size(10).text_color(t.dim)
-      .child("Less").children([0, 1, 2, 3, 4].map((l) => div().size(9).rounded(2)
-        .when(l === 0, (el) => el.bg(t.border)).when(l > 0, (el) => el.bg(colors[l])))).child("More");
-    return section(t, `Calendar · ${METRIC_LABEL[this.metric]} · last ${columns.length} week(s)`, [grid, range, legend],
-      "usage-section-trend");
+    const projects = recap.projects;
+    const count = projects.reduce((n, project) => n + project.sessions.length, 0);
+    const matched = recap.log_requests - recap.unmatched_requests;
+    const coverage = recap.log_requests ? Math.round(100 * matched / recap.log_requests) + "%" : "—";
+    const summary = h_flex().flex_none().gap(6);
+    for (const [label, value] of [["Projects", projects.length], ["Sessions", count], ["Matched", coverage]]) {
+      summary.child(v_flex().flex_1().min_w(0).rounded(6).gap(2).p(8).bg(t.chrome)
+        .child(div().text_size(10).text_color(t.muted).child(label))
+        .child(div().text_size(14).font_semibold().child(String(value))));
+    }
+    box.child(summary);
+    box.child(note(num(matched) + " of " + num(recap.log_requests) + " logged requests · " +
+      num(recap.unmatched_requests) + " unassigned"));
+    box.child(div().text_size(10).text_color(t.muted).child("Shares use logged requests only. Daily rollups excluded."));
+    if (recap.truncated) box.child(note("Limited to the most active sessions. Remaining requests are unassigned."));
+    if (!projects.length) return box.child(note("No matching local Codex or Claude Code sessions for this range."));
+    projects.slice(0, this.projectLimit).forEach((project, index) => {
+      const open = this.expandedProject === project.path;
+      const id = "usage-project-" + index;
+      const share = 100 * project.requests / Math.max(1, recap.log_requests);
+      const color = [t.accent, t.ansi2, t.ansi3, t.ansi5][index % 4] || t.accent;
+      const card = v_flex().flex_none().gap(7).p(10).rounded(8).bg(t.chrome)
+        .border_1().border_color(open ? t.accent : t.border);
+      const name = project.path.split(/[\\/]/).filter(Boolean).pop() || project.path;
+      card.child(v_flex().id(id).flex_none().gap(3).cursor_pointer().tooltip(project.path)
+        .on_click((_, cx) => {
+          this.expandedProject = open ? null : project.path;
+          this.sessionLimit = 10;
+          cx.notify();
+        })
+        .child(h_flex().items_center().gap(5)
+          .child(div().text_color(t.muted).child(open ? "▾" : "▸"))
+          .child(div().flex_1().min_w(0).truncate().font_semibold().child(name))
+          .child(div().text_size(10).text_color(t.muted).child(quantity(project.sessions.length, "session")))
+          .child(div().font_semibold().text_size(12).child(share.toFixed(1) + "%")))
+        .child(div().truncate().text_size(10).text_color(t.muted).child(project.path))
+        .child(div().w_full().h(4).rounded(2).bg(t.border).my(3)
+          .child(div().id(id + "-share").h(4).rounded(2).w(share.toFixed(2) + "%").bg(color)))
+        .child(note(totals(project))));
+      if (open) {
+        for (const session of project.sessions.slice(0, this.sessionLimit)) {
+          card.child(v_flex().flex_none().gap(3).border_t(1).border_color(t.border).pt(6)
+            .child(h_flex().items_center().gap(5)
+              .child(appGlyph(session.app_type, 14, t))
+              .child(div().flex_1().min_w(0).truncate().tooltip(session.id).text_size(12).text_color(t.accent)
+                .child(appName(session.app_type) + " · " + session.id)))
+            .child(note(stamp(session.first) + " → " + stamp(session.last)))
+            .child(note(totals(session))));
+        }
+        if (project.sessions.length > this.sessionLimit) card.child(button(id + "-more", "More sessions", t,
+          cx => { this.sessionLimit += 10; cx.notify(); }));
+      }
+      box.child(card);
+    });
+    if (projects.length > this.projectLimit) box.child(button("usage-more-projects", "More projects", t,
+      cx => { this.projectLimit += 12; cx.notify(); }));
+    return box;
   }
 
   renderDetails(data, t) {
@@ -1035,7 +1085,7 @@ export class Usage {
       providers: Array.isArray(data.by_provider) ? data.by_provider.length : 0,
       models: Array.isArray(data.top_models) ? data.top_models.length : 0,
     };
-    const tabs = h_flex().id("usage-tabs").flex_none().gap(4).items_center()
+    const tabs = h_flex().id("usage-tabs").flex_none().gap(4).items_center().flex_wrap().pb(6).border_b(1).border_color(t.border)
       .children(TABS.map((tab) => button("usage-tab-" + tab.id, `${tab.label} ${num(tally[tab.id])}`, t,
         (cx) => this.setTab(tab.id, cx), this.tab === tab.id)));
     const panel = v_flex().id("usage-tab-panel").flex_none().gap(4);
@@ -1050,7 +1100,7 @@ export class Usage {
   renderModels(data, t) {
     const models = Array.isArray(data.top_models) ? data.top_models : [];
     const list = v_flex().id("usage-models").flex_none().gap(6);
-    if (!models.length) return list.child(div().text_size(11).text_color(t.dim).child("No model data."));
+    if (!models.length) return list.child(div().text_size(11).text_color(t.muted).child("No model data."));
     const max = Math.max(1e-9, ...models.map((m) => realTokens(m)));
     return list.children(models.map((m, i) => v_flex().id("usage-model-" + i).flex_none().gap(2)
       .child(metricRow("usage-model-row-" + i, m.model || "unknown",
@@ -1063,7 +1113,7 @@ export class Usage {
   renderProviderStats(data, t) {
     const rows = Array.isArray(data.by_provider) ? data.by_provider : [];
     const list = v_flex().id("usage-provider-stats").flex_none().gap(5);
-    if (!rows.length) return list.child(div().text_size(11).text_color(t.dim).child("No provider data."));
+    if (!rows.length) return list.child(div().text_size(11).text_color(t.muted).child("No provider data."));
     const providers = Array.isArray(data.providers) ? data.providers : [];
     return list.children(rows.map((r, i) => {
       const known = findProvider(providers, r);
@@ -1078,14 +1128,15 @@ export class Usage {
   renderLogs(data, t) {
     const logs = Array.isArray(data.recent_logs) ? data.recent_logs : [];
     const list = v_flex().id("usage-logs").flex_none().gap(2);
-    if (!logs.length) return list.child(div().text_size(11).text_color(t.dim).child("No requests in this window."));
-    const head = h_flex().id("usage-log-head").flex_none().gap(6).text_size(10).text_color(t.dim).py(2)
+    if (!logs.length) return list.child(div().text_size(11).text_color(t.muted).child("No requests in this window."));
+    const head = h_flex().id("usage-log-head").flex_none().gap(6).text_size(10).text_color(t.muted).py(2)
       .child(div().w(44).flex_none().child("Time"))
       .child(div().w(18).flex_none())
       .child(div().flex_1().min_w(0).child("Model / Provider"))
       .child(div().flex_none().w(64).text_right().child("Tokens"))
       .child(div().flex_none().w(64).text_right().child("Cost"));
-    const rows = logs.map((log, i) => {
+    let lastDay = "";
+    const rows = logs.flatMap((log, i) => {
       const app = log.app_type || "";
       const time = log.created_at ? new Date(numberOf(log.created_at) * 1000) : null;
       const hhmm = time ? String(time.getHours()).padStart(2, "0") + ":" + String(time.getMinutes()).padStart(2, "0") : "—";
@@ -1098,7 +1149,11 @@ export class Usage {
           (log.cache_hit_rate !== null ? ` · hit ${hitPercent(log.cache_hit_rate)}` : ""),
         `cost ${money(log.cost_usd, 6)}${numberOf(log.cost_usd) === 0 ? " (zero-cost)" : ""}`,
       ].join("\n");
-      return h_flex().id("usage-log-" + i).flex_none().gap(6).items_center().tooltip(detail).text_size(11)
+      const day = time ? dayKey(time) : "";
+      const dailyHeader = day && day !== lastDay && data.start_date !== data.end_date;
+      lastDay = day;
+      const line = h_flex().id("usage-log-" + i).flex_none().gap(6).items_center().tooltip(detail).text_size(11)
+        .py(3).rounded(4).hover(el => el.bg(t.hover))
         .when(!ok, (el) => el.rounded(4).bg(t.blocked + "18"))
         .child(div().w(44).flex_none().text_color(t.muted).child(hhmm))
         .child(div().w(18).flex_none().child(appGlyph(app, 14, t)))
@@ -1106,10 +1161,14 @@ export class Usage {
         .child(div().flex_none().w(64).text_right().text_color(t.muted).child(compact(realTokens(log))))
         .child(div().flex_none().w(64).text_right().text_color(numberOf(log.cost_usd) === 0 ? t.dim : t.foreground)
           .child(money(log.cost_usd, numberOf(log.cost_usd) < 0.01 ? 4 : 2)));
+      return dailyHeader ? [
+        div().id("usage-log-date-" + day).flex_none().pt(4).pb(2).font_medium().text_size(10).text_color(t.accent).child(day),
+        line,
+      ] : [line];
     });
     const note = data.recent_logs_truncated
       ? `Latest ${logs.length} of ${num(data.totals?.requests)} requests (totals include all of them).` : null;
-    return list.child(head).children(rows).when(Boolean(note), (el) => el.child(div().text_size(10).text_color(t.dim).child(note)));
+    return list.child(head).children(rows).when(Boolean(note), (el) => el.child(div().text_size(10).text_color(t.muted).child(note)));
   }
 
   renderProviders(data, t) {
@@ -1138,7 +1197,7 @@ export class Usage {
           .when(Boolean(p.app_type), (el) => el.child(appGlyph(p.app_type, 14, t)))
           .child(div().flex_1().min_w(0).truncate().tooltip(name).font_medium().child(name))
           .child(div().flex_none().text_size(10).text_color(healthColor).child(healthy)))
-        .when(Boolean(p.app_type || p.is_current), (el) => el.child(div().text_size(10).text_color(t.dim).child(
+        .when(Boolean(p.app_type || p.is_current), (el) => el.child(div().text_size(10).text_color(t.muted).child(
           [p.app_type, p.is_current ? "current" : null].filter(Boolean).join(" · "))))
         .when(budgets.length > 0, (el) => el.child(v_flex().id("usage-budget-" + id).flex_none().gap(3)
           .children(budgets)));

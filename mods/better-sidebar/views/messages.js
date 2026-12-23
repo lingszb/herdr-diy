@@ -550,12 +550,7 @@ export class Messages {
       .child(button("sources", "Sources", cx => {
         this.showSources = !this.showSources; this.picking = this.reading = false; cx.notify();
       }, t, this.showSources))
-      .child(button("refresh", "↻", cx => { this.refresh(cx); this.syncA2A(cx); }, t, false, this.busy).tooltip("Refresh history"))
-      .child(button("back", "Back", () => {
-        const prev = shared("better-sidebar.messages.previous");
-        run("layout.select", { stack: "panel-body", child: prev || "files" });
-        if (!prev) run("layout.hide", { id: "panel" });
-      }, t)));
+      .child(button("refresh", "↻", cx => { this.refresh(cx); this.syncA2A(cx); }, t, false, this.busy).tooltip("Refresh history")));
     if (this.showSources) {
       box.child(line(t, "Auto-captures hc send, hc run, <hc> markers & reviews into data/diy-a2a-log.json"))
         .child(row().children(["codex", "claude"].map(type =>

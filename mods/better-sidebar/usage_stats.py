@@ -2,9 +2,15 @@
 """Read-only usage statistics collector for the local CC Switch database.
 
 Usage:
-    python -I -B -X utf8 usage_stats.py --window today|7d|14d|30d|all|custom
-        [--start YYYY-MM-DD] [--end YYYY-MM-DD]
-        [--app <app_type>]... [--db <path>] [--fingerprint <previous>]
+    python -I -B -X utf8 usage_stats.py --window today|7d|14d|30d|all|custom|24h
+        [--start YYYY-MM-DD|YYYY-MM-DDTHH:mm] [--end YYYY-MM-DD|YYYY-MM-DDTHH:mm|now]
+        [--app <app_type>]... [--db <path>] [--fingerprint <previous>] [--recap]
+
+``24h`` is a rolling 24 hour window ending at the current local time. Custom
+ranges whose start or end carry a local minute (or ``--end now``) only use
+raw request logs, because daily rollups cannot be attributed to a partial day;
+such results carry ``detail_only: true``. Recap generation is opt-in and
+degraded independently from the statistics.
 
 Security posture:
 - The database is only ever opened through an SQLite ``mode=ro`` URI with a
@@ -23,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import re
@@ -36,10 +43,13 @@ DEFAULT_DB_RELATIVE = ('.cc-switch', 'cc-switch.db')
 TOP_MODELS_LIMIT = 10
 RECENT_LOGS_LIMIT = 40
 
-# window name -> number of calendar days including today (None means all history).
-# "custom" uses --start/--end (inclusive YYYY-MM-DD local dates).
-WINDOWS = {'today': 1, '7d': 7, '14d': 14, '30d': 30, 'all': None, 'custom': None}
+# window name -> number of calendar days including today (None means all history
+# or a window handled separately, i.e. "custom" and rolling "24h").
+# "custom" uses --start/--end: local YYYY-MM-DD dates or YYYY-MM-DDTHH:mm
+# minutes, and "--end now" for the current local time.
+WINDOWS = {'today': 1, '7d': 7, '14d': 14, '30d': 30, 'all': None, 'custom': None, '24h': None}
 MAX_CUSTOM_DAYS = 366
+MINUTE_FORMAT = '%Y-%m-%dT%H:%M'
 
 COLUMN_WHITELIST = {
     'proxy_request_logs': frozenset({
@@ -125,6 +135,7 @@ METRIC_KEYS = (
 
 EMAIL_RE = re.compile(r'([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})')
 DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+MINUTE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$')
 APP_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.\-]{0,39}$')
 
 
@@ -221,16 +232,32 @@ def _file_signature(path: Path):
     return [stat.st_size, stat.st_mtime_ns]
 
 
-def compute_fingerprint(db_path: Path, window: str, today: date, apps=None, start=None, end=None) -> str:
+def _iso_or_none(value):
+    if value is None:
+        return None
+    return value.isoformat() if hasattr(value, 'isoformat') else str(value)
+
+
+def compute_fingerprint(db_path: Path, window: str, today: date, apps=None, start=None, end=None,
+                        *, detail_only=False, recap=False, now_bucket=None) -> str:
+    """Fingerprint of everything that can change the collected result.
+
+    ``day`` drives the local-day windows. For ``24h`` and custom ranges ending
+    at ``now`` the window edge moves with the wall clock, so the fingerprint
+    follows ``now_bucket`` (the current local minute).
+    """
     resolved = Path(db_path)
     payload = {
-        'v': 4,
+        'v': 5,
         'path': str(resolved),
         'window': window,
         'apps': list(apps or []),
-        'start': start.isoformat() if start is not None else None,
-        'end': end.isoformat() if end is not None else None,
+        'start': _iso_or_none(start),
+        'end': _iso_or_none(end),
+        'detail_only': bool(detail_only),
+        'recap': bool(recap),
         'day': today.isoformat(),
+        'now_bucket': now_bucket,
         'db': _file_signature(resolved),
         'wal': _file_signature(Path(str(resolved) + '-wal')),
     }
@@ -486,10 +513,30 @@ def _load_recent_logs(conn, params, where, app_filters=None):
     return out, truncated
 
 
-def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app_filters=None):
+def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app_filters=None,
+             start_ts=None, end_ts=None, recap=False, start_at=None, end_at=None):
+    """Collect statistics inside ``[start_ts, end_ts)``.
+
+    ``start``/``end_date`` are calendar dates used for rollup selection and for
+    the reported ``start_date``/``end_date``. When ``start_ts``/``end_ts`` are
+    given the range is a minute-precise range: only raw logs can be attributed
+    exactly, so rollups are skipped and ``detail_only`` is set in the result.
+    """
     user_version = conn.execute('PRAGMA user_version').fetchone()[0]
     start_str = start.isoformat() if start is not None else None
     end_str = end_date.isoformat()
+    detail_only = start_ts is not None or end_ts is not None
+    if not detail_only and start is not None:
+        start_ts = _day_start_ts(start)
+    if end_ts is None:
+        end_ts = _day_start_ts(end_date + timedelta(days=1))
+    result_meta = {}
+    if detail_only:
+        result_meta['detail_only'] = True
+        if start_at is not None:
+            result_meta['start_at'] = start_at
+        if end_at is not None:
+            result_meta['end_at'] = end_at
 
     missing_tables = []
     missing_columns = {}
@@ -519,6 +566,7 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
             'missing_tables': missing_tables,
             'missing_columns': missing_columns,
             'warnings': ['schema_changed'],
+            **result_meta,
         }
 
     status = 'ok'
@@ -533,7 +581,11 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
         )
 
     # --- Rollups in the window -------------------------------------------
-    if start is not None:
+    # Daily rollups cannot be split to the minute, so a minute-precise range
+    # never reads them and reports only exactly attributable request logs.
+    if detail_only:
+        rollup_rows = []
+    elif start is not None:
         rollup_rows = _select(
             conn, 'usage_daily_rollups', ROLLUP_SELECT + model_keys,
             'date >= ? AND date <= ?', (start_str, end_str), 'date',
@@ -616,12 +668,12 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
 
     # --- Raw logs in the window (grouped by local day) -------------------
     _require_columns('proxy_request_logs', LOG_GROUP_COLUMNS)
-    end_ts = _day_start_ts(end_date + timedelta(days=1))
+    end_ts = int(end_ts)
     where = ['created_at IS NOT NULL', 'created_at < ?']
     params = [end_ts]
-    if start is not None:
+    if start_ts is not None:
         where.append('created_at >= ?')
-        params.append(_day_start_ts(start))
+        params.append(int(start_ts))
     # Keep the full rollup key when available. Older schemas may lack model variants.
     variants = ''.join(', ' + key for key in model_keys) if covered else ''
     _require_columns('proxy_request_logs', model_keys)
@@ -734,11 +786,16 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
     sources_by_app_list.sort(key=lambda item: (-item['requests'], item['app_type'], item['data_source']))
 
     recent_logs, recent_logs_truncated = _load_recent_logs(conn, params, where, app_filters)
+    recap_result = None
+    if recap:
+        # Opt-in only: a missing or failing recap module must not affect stats.
+        recap_result = _collect_recap(conn, where, params, app_filters or [])
 
     result = {
         'status': status,
         'window': window,
         'app_filter': app_filters if app_filters else None,
+        **result_meta,
         'available_apps': app_rank,
         'start_date': start_str,
         'end_date': end_str,
@@ -768,9 +825,46 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
         },
         'warnings': warnings,
     }
+    if recap:
+        result['recap'] = recap_result
     if reason:
         result['reason'] = reason
     return result
+
+
+# ---------------------------------------------------------------------------
+# Optional recap module (loaded from the script directory, independent failure)
+# ---------------------------------------------------------------------------
+
+_RECAP_MODULE_NAME = '_herdr_usage_recap'
+
+
+def _recap_module_path() -> Path:
+    return Path(__file__).resolve().with_name('usage_recap.py')
+
+
+def _load_recap():
+    spec = importlib.util.spec_from_file_location(_RECAP_MODULE_NAME, _recap_module_path())
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _collect_recap(conn, where, params, apps):
+    """Call the sibling ``usage_recap.collect_recap`` with independent degradation.
+
+    ``python -I`` keeps the script directory off ``sys.path``, so the module is
+    loaded by file path rather than by import name. Any failure degrades only
+    the ``recap`` field; statistics remain untouched.
+    """
+    unavailable = {'status': 'unavailable', 'reason': 'recap_unavailable'}
+    try:
+        module = _load_recap()
+        return module.collect_recap(conn, where, params, apps)
+    except FileNotFoundError:
+        return unavailable
+    except Exception as exc:
+        return {**unavailable, 'detail': type(exc).__name__}
 
 
 # ---------------------------------------------------------------------------
@@ -786,8 +880,97 @@ def _parse_day(value):
         return None
 
 
+def _parse_custom_bound(value):
+    """Parse a custom bound: local YYYY-MM-DD, YYYY-MM-DDTHH:mm, or 'now'.
+
+    Returns ``('date', d)``, ``('minute', dt)``, ``('now', None)`` or None when
+    the value is malformed. ``now`` is only meaningful for an end bound.
+    """
+    if not isinstance(value, str):
+        return None
+    if value == 'now':
+        return ('now', None)
+    if DATE_RE.match(value):
+        day = _parse_day(value)
+        return ('date', day) if day is not None else None
+    if MINUTE_RE.match(value):
+        try:
+            return ('minute', datetime.strptime(value, MINUTE_FORMAT))
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_custom_range(current_time, today, start_date, end_date):
+    """Resolve a custom range into dates plus optional exact timestamps.
+
+    Returns ``(start_date, end_date, start_ts, end_ts, start_at, end_at,
+    now_bucket)`` or None for an invalid/reversed range. ``start_ts``/``end_ts``
+    are only set for minute-precise ranges (``[start_ts, end_ts)``). Only
+    moving bounds need a minute bucket for fingerprint invalidation.
+    """
+    start_bound = _parse_custom_bound(start_date) if start_date else None
+    end_bound = _parse_custom_bound(end_date) if end_date else None
+    if start_date and (start_bound is None or start_bound[0] == 'now'):
+        return None
+    if end_date and end_bound is None:
+        return None
+    if start_bound is None:
+        start_bound = ('date', today - timedelta(days=6))
+    if end_bound is None:
+        end_bound = ('date', today)
+    now_bucket = current_time.strftime(MINUTE_FORMAT)
+
+    if start_bound[0] == 'date' and end_bound[0] == 'date':
+        start = start_bound[1]
+        end_date_obj = end_bound[1]
+        if end_date_obj > today:
+            end_date_obj = today
+        if start > end_date_obj:
+            return None
+        if (end_date_obj - start).days + 1 > MAX_CUSTOM_DAYS:
+            start = end_date_obj - timedelta(days=MAX_CUSTOM_DAYS - 1)
+        return start, end_date_obj, None, None, None, None, None
+
+    if start_bound[0] == 'minute':
+        start_boundary = start_bound[1]
+    else:
+        start_boundary = datetime.combine(start_bound[1], time.min)
+    start_ts = int(start_boundary.timestamp())
+
+    end_is_now = end_bound[0] == 'now'
+    minute_end = end_bound[0] == 'minute' and end_bound[1] <= current_time
+    if end_is_now:
+        # Include requests up to and including the current second.
+        end_ts = int(current_time.timestamp()) + 1
+    elif minute_end:
+        # A whole minute bound covers that minute inclusively.
+        end_ts = int(end_bound[1].timestamp()) + 60
+    elif end_bound[0] == 'minute':
+        # A future minute is clamped to now, like future dates are clamped to today.
+        end_ts = int(current_time.timestamp()) + 1
+    else:
+        end_day = end_bound[1]
+        if end_day > today:
+            end_day = today
+        end_ts = _day_start_ts(end_day + timedelta(days=1))
+
+    if start_ts >= end_ts:
+        return None
+    max_span = MAX_CUSTOM_DAYS * 86400
+    if end_ts - start_ts > max_span:
+        start_ts = end_ts - max_span
+    start_display = datetime.fromtimestamp(start_ts)
+    end_display = datetime.fromtimestamp(end_ts - 1)
+    start_at = start_display.strftime(MINUTE_FORMAT)
+    end_at = end_display.strftime(MINUTE_FORMAT)
+    moving = end_is_now or (end_bound[0] == 'minute' and not minute_end)
+    return (start_display.date(), end_display.date(), start_ts, end_ts,
+            start_at, end_at, now_bucket if moving else None)
+
+
 def collect(window, db_path=None, previous_fingerprint=None, now=None, app=None, apps=None,
-            start_date=None, end_date=None):
+            start_date=None, end_date=None, recap=False):
     """Collect usage statistics and always return a JSON-serializable dict."""
     if window not in WINDOWS:
         return {'status': 'unavailable', 'reason': 'invalid_window', 'window': str(window)}
@@ -807,24 +990,52 @@ def collect(window, db_path=None, previous_fingerprint=None, now=None, app=None,
 
     current_time = _local_naive(now)
     today = current_time.date()
-    start = _window_start(window, today)
-    end_date_obj = today
-    if window == 'custom':
-        start = _parse_day(start_date) or (today - timedelta(days=6))
-        end_date_obj = _parse_day(end_date) or today
-        if end_date_obj > today:
-            end_date_obj = today
-        if start > end_date_obj:
-            return {'status': 'unavailable', 'reason': 'invalid_range', 'window': window}
-        if (end_date_obj - start).days + 1 > MAX_CUSTOM_DAYS:
-            start = end_date_obj - timedelta(days=MAX_CUSTOM_DAYS - 1)
     generated_at = int(current_time.timestamp())
+    start = None
+    end_date_obj = today
+    start_ts = None
+    end_ts = None
+    start_at = None
+    end_at = None
+    detail_only = False
+    now_bucket = None
+
+    if window == '24h':
+        detail_only = True
+        now_bucket = current_time.strftime(MINUTE_FORMAT)
+        rolling_start = datetime.fromtimestamp(generated_at - 86400)
+        start = rolling_start.date()
+        end_date_obj = current_time.date()
+        start_ts = generated_at - 86400
+        end_ts = generated_at + 1
+        start_at = rolling_start.strftime(MINUTE_FORMAT)
+        end_at = current_time.strftime(MINUTE_FORMAT)
+        fp_start, fp_end = start_at, end_at
+    elif window == 'custom':
+        resolved = _resolve_custom_range(current_time, today, start_date, end_date)
+        if resolved is None:
+            return {'status': 'unavailable', 'reason': 'invalid_range', 'window': window}
+        start, end_date_obj, start_ts, end_ts, start_at, end_at, now_bucket = resolved
+        fp_start, fp_end = start_at or start, end_at or end_date_obj
+        detail_only = start_ts is not None or end_ts is not None
+    else:
+        start = _window_start(window, today)
+        end_date_obj = today
+        fp_start = start.isoformat() if start is not None else None
+        fp_end = end_date_obj.isoformat()
+
     path = _resolve_db_path(db_path)
     filter_value = app_filters if app_filters else None
     base = {'window': window, 'app_filter': filter_value, 'db': str(path), 'generated_at': generated_at}
-    if window == 'custom':
-        base['start_date'] = start.isoformat()
+    if window in ('custom', '24h'):
+        base['start_date'] = start.isoformat() if start is not None else None
         base['end_date'] = end_date_obj.isoformat()
+    if detail_only:
+        base['detail_only'] = True
+        if start_at is not None:
+            base['start_at'] = start_at
+        if end_at is not None:
+            base['end_at'] = end_at
 
     try:
         exists = path.is_file()
@@ -833,7 +1044,10 @@ def collect(window, db_path=None, previous_fingerprint=None, now=None, app=None,
     if not exists:
         return {**base, 'status': 'unavailable', 'reason': 'missing_db'}
 
-    fingerprint = compute_fingerprint(path, window, today, app_filters, start, end_date_obj)
+    fingerprint = compute_fingerprint(
+        path, window, today, app_filters, fp_start, fp_end,
+        detail_only=detail_only, recap=bool(recap), now_bucket=now_bucket,
+    )
     if previous_fingerprint and previous_fingerprint == fingerprint:
         return {'unchanged': True, 'fingerprint': fingerprint}
 
@@ -845,7 +1059,9 @@ def collect(window, db_path=None, previous_fingerprint=None, now=None, app=None,
         conn.execute('PRAGMA query_only = ON')
         # Use one read snapshot if CC Switch rolls up logs during collection.
         conn.execute('BEGIN')
-        return _collect(conn, path, window, start, end_date_obj, generated_at, fingerprint, filter_value)
+        return _collect(conn, path, window, start, end_date_obj, generated_at, fingerprint,
+                        filter_value, start_ts=start_ts, end_ts=end_ts, recap=bool(recap),
+                        start_at=start_at, end_at=end_at)
     except sqlite3.OperationalError as exc:
         return _db_failure(base, fingerprint, exc)
     except sqlite3.DatabaseError as exc:
@@ -874,11 +1090,12 @@ def main(argv=None):
     parser.add_argument('--end', default=None)
     parser.add_argument('--db', default=None)
     parser.add_argument('--fingerprint', default=None)
+    parser.add_argument('--recap', action='store_true')
     args = parser.parse_args(argv)
 
     try:
         result = collect(args.window, args.db, args.fingerprint, apps=args.app,
-                         start_date=args.start, end_date=args.end)
+                         start_date=args.start, end_date=args.end, recap=args.recap)
     except Exception as exc:  # pragma: no cover - collect already guards everything
         result = {
             'status': 'unavailable',
