@@ -11,8 +11,8 @@ function load(file, names, dependencies = {}) {
 const { ago } = load('prs.js', 'ago');
 const {
   ISSUE_STATES, parseTaskProgress, filterIssues, collectFacets, splitQuotedBlocks,
-  issueRepoFromUrl, describeGhError,
-} = load('issues.js', 'ISSUE_STATES, parseTaskProgress, filterIssues, collectFacets, splitQuotedBlocks, issueRepoFromUrl, describeGhError', { ago });
+  issueRepoFromUrl, describeGhError, normalizeIssue, ghFailure,
+} = load('issues.js', 'ISSUE_STATES, parseTaskProgress, filterIssues, collectFacets, splitQuotedBlocks, issueRepoFromUrl, describeGhError, normalizeIssue, ghFailure', { ago });
 
 const LIST_FIELDS = 'number,title,state,author,labels,assignees,updatedAt,comments,url';
 const VIEW_FIELDS = 'number,title,state,body,author,labels,assignees,createdAt,updatedAt,url,comments';
@@ -132,6 +132,7 @@ test('Issue list uses gh, caches for a minute and ignores stale state responses'
   };
   const I = load('issues.js', 'resetIssues, loadIssues, setIssueState', {
     exec, ago, Date: { now: () => now }, clearIssueWrites: () => {},
+    resetIssueCollab: () => {}, clearIssueCollab: () => {},
   });
   const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() { notices.push(1); } };
   const v = { root: '/repo', context: 'ctx', on: null, tab: 'issues', issueState: 'open' };
@@ -190,7 +191,9 @@ test('Issue list uses gh, caches for a minute and ignores stale state responses'
 test('Issue list reports gh failures and drops filters that vanished', async () => {
   let reply;
   const exec = async () => reply;
-  const I = load('issues.js', 'resetIssues, loadIssues', { exec, ago, clearIssueWrites: () => {} });
+  const I = load('issues.js', 'resetIssues, loadIssues', {
+    exec, ago, clearIssueWrites: () => {}, resetIssueCollab: () => {}, clearIssueCollab: () => {},
+  });
   const cx = { spawn(fn) { return fn(cx); }, notify() {} };
   const v = { root: '/repo', context: 'ctx', on: null, tab: 'issues', issueState: 'open' };
   I.resetIssues(v);
@@ -220,6 +223,7 @@ test('Issue list reports gh failures and drops filters that vanished', async () 
 
   const failing = load('issues.js', 'resetIssues, loadIssues', {
     exec: async () => { throw new Error('spawn gh ENOENT'); }, ago, clearIssueWrites: () => {},
+    resetIssueCollab: () => {}, clearIssueCollab: () => {},
   });
   const missing = { root: '/repo', context: 'ctx', on: null, tab: 'issues', issueState: 'open' };
   failing.resetIssues(missing);
@@ -237,7 +241,7 @@ test('Issue detail is read lazily with its repository and stale replies are igno
     return new Promise(resolve => replies.push(resolve));
   };
   const I = load('issues.js', 'resetIssues, selectIssue', {
-    exec, ago, clearIssueWrites: () => {},
+    exec, ago, clearIssueWrites: () => {}, resetIssueCollab: () => {}, clearIssueCollab: () => {},
   });
   const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
   const v = { root: '/repo', context: 'ctx', on: null, tab: 'issues', issueState: 'open' };
@@ -340,6 +344,7 @@ test('Issues panel renders list rows and detail without DOM errors', () => {
     Scrollbar: { vertical: () => element },
     TextView: { markdown: () => element },
     ...IW, clearIssueWrites: () => {},
+    issueLinksBar: () => null, issueDispatchBar: () => null,
   });
   const v = {
     root: '/repo', issueState: 'open', issueQuery: '', issueLabel: null, issueAssignee: null,
@@ -729,4 +734,443 @@ test('Issue action bar and composer render cleanly under the DOM mock', () => {
   clearIssueWrites(v);
   assert.equal(v.armed, null);
   assert.equal(v.issueCommentInput.value(), '');
+});
+
+test('parseIssueLinks finds parent, blockers and subtasks outside fences and drops self references', () => {
+  const IC = load('issuecollab.js', 'parseIssueLinks');
+  const body = [
+    'parent: #10',
+    'Part of #11',
+    '父任务：#12',
+    'blocked by #20',
+    'Depends on #21',
+    'waits for #22',
+    'wait on #23',
+    '阻塞于: #24',
+    '依赖 #25',
+    '等待：#26',
+    '- [x] #30 done task',
+    '- [ ] #31 open task',
+    '* [X] #32 star task',
+    '1. [ ] #33 numbered task',
+    'parent: #10',
+    'blocked by #20',
+    '- [x] #30 duplicate task',
+    '```md',
+    'parent: #99',
+    'blocked by #98',
+    '- [x] #97 fenced',
+    '```',
+    '~~~',
+    'depends on #96',
+    '- [ ] #95 tilde fence',
+    '~~~',
+    'self parent: #12',
+    'blocked by #12',
+    '- [x] #12 self task',
+  ].join('\n');
+  assert.deepEqual(IC.parseIssueLinks(body, 12), {
+    parent: [10, 11],
+    blockedBy: [20, 21, 22, 23, 24, 25, 26],
+    subtasks: [
+      { number: 30, done: true },
+      { number: 31, done: false },
+      { number: 32, done: true },
+      { number: 33, done: false },
+    ],
+  });
+  assert.deepEqual(IC.parseIssueLinks('', null), { parent: [], blockedBy: [], subtasks: [] });
+  assert.deepEqual(IC.parseIssueLinks(null), { parent: [], blockedBy: [], subtasks: [] });
+  assert.deepEqual(IC.parseIssueLinks('父任务 #7\n等待 #8\n- [ ] no number', 7), {
+    parent: [], blockedBy: [8], subtasks: [],
+  });
+});
+
+test('formatDispatchMessage includes slug, number, title, URL, task progress and clips long bodies', () => {
+  const IC = load('issuecollab.js', 'formatDispatchMessage', { parseTaskProgress, issueRepoFromUrl });
+  const long = 'x'.repeat(3000);
+  const d = {
+    number: 12, title: 'Fix login', url: 'https://github.com/acme/app/issues/12',
+    body: '- [x] one\n- [ ] two\n\n' + long,
+  };
+  const message = IC.formatDispatchMessage(d, 'github.com/acme/app');
+  assert.match(message, /\[github\.com\/acme\/app#12\] Fix login/);
+  assert.match(message, /URL: https:\/\/github\.com\/acme\/app\/issues\/12/);
+  assert.match(message, /Tasks: 1\/2/);
+  assert.equal(message.includes('x'.repeat(1300)), false);
+  assert.ok(message.length < 1400, `message clipped, got ${message.length}`);
+  const short = IC.formatDispatchMessage({ ...d, body: '' }, 'github.com/acme/app');
+  assert.equal(short.includes('Tasks:'), false);
+  assert.equal(short.trim().endsWith(d.url), true);
+});
+
+test('dispatchTargets keeps only valid addresses and tolerates empty input', () => {
+  const IC = load('issuecollab.js', 'dispatchTargets');
+  assert.deepEqual(IC.dispatchTargets(null), []);
+  assert.deepEqual(IC.dispatchTargets([]), []);
+  assert.deepEqual(
+    IC.dispatchTargets([
+      null, {}, { address: '' }, { address: '  ' },
+      { address: 't1', name: 'Codex', status: 'idle', title: 'Codex', cwd: '/r' },
+      { address: 't1', name: 'duplicate' },
+      { address: 't2', title: 'Claude' },
+    ]),
+    [
+      { address: 't1', name: 'Codex', status: 'idle', title: 'Codex', cwd: '/r' },
+      { address: 't2', name: 'Claude', status: '', title: 'Claude', cwd: '' },
+    ],
+  );
+});
+
+test('dispatchIssue arms, refuses bad input, sends the exact prompt and records the ledger', async () => {
+  const sent = [], ledger = [];
+  const exec = async () => ({ code: 0, stdout: '', stderr: '' });
+  const ops = load('ops.js', 'op, confirmAction, refuse', { exec, READ: [], ABORT: {} });
+  const IC = load('issuecollab.js', 'dispatchIssue, formatDispatchMessage', {
+    ...ops, issueRepoFromUrl, parseTaskProgress, describeGhError, normalizeIssue, ghFailure,
+    selectIssue: () => {},
+  });
+  const pending = [];
+  const cx = { notify() {}, timer: { after() {} }, spawn(fn) { pending.push(fn(cx)); } };
+  const d = {
+    number: 7, title: 'Fix bug', url: 'https://github.com/acme/app/issues/7',
+    body: '- [x] one\n- [ ] two\n\nDetails',
+  };
+  const v = { context: 'ctx', armSeq: 0, armed: null, busy: null, note: null, blocked: () => false };
+  const opts = {
+    send: async (address, message) => { sent.push([address, message]); return { messageId: 'm-1' }; },
+    append: async (line, record) => { ledger.push([line, record]); },
+  };
+
+  IC.dispatchIssue(v, d, '', cx, opts);
+  assert.equal(v.note.ok, false);
+  assert.match(v.note.text, /agent/i);
+  assert.equal(v.armed, null);
+  assert.equal(sent.length, 0);
+  IC.dispatchIssue(v, { ...d, url: 'https://github.com/acme/app/pull/7' }, 't1', cx, opts);
+  assert.equal(v.note.ok, false);
+  assert.match(v.note.text, /repository/i);
+  assert.equal(sent.length, 0);
+
+  v.note = null;
+  IC.dispatchIssue(v, d, 't1', cx, opts);
+  assert.equal(v.armed, 'issue-dispatch:github.com/acme/app#7:t1');
+  assert.equal(pending.length, 0, 'first click only arms');
+  assert.equal(sent.length, 0);
+  IC.dispatchIssue(v, d, 't1', cx, opts);
+  assert.equal(v.armed, null);
+  assert.equal(pending.length, 1);
+  await pending[0];
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0][0], 't1');
+  assert.equal(sent[0][1], IC.formatDispatchMessage(d, 'github.com/acme/app'));
+  assert.match(sent[0][1], /\[github\.com\/acme\/app#7\] Fix bug/);
+  assert.equal(ledger.length, 1);
+  const [line, record] = ledger[0];
+  assert.equal(line, JSON.stringify(record) + '\n');
+  assert.equal(record.type, 'dispatch');
+  assert.equal(record.issue, 7);
+  assert.equal(record.repo, 'github.com/acme/app');
+  assert.equal(record.url, d.url);
+  assert.equal(record.recipient, 't1');
+  assert.equal(record.title, 'Fix bug');
+  assert.equal(record.messageId, 'm-1');
+  assert.equal(Number.isFinite(record.time), true);
+  assert.equal(v.note.ok, true);
+  assert.match(v.note.text, /Dispatched #7 to t1/);
+
+  // A failed ledger append still reports the dispatch and surfaces the reason.
+  const failingLedger = { ...opts, append: async () => { throw new Error('disk full'); } };
+  IC.dispatchIssue(v, d, 't2', cx, failingLedger);
+  IC.dispatchIssue(v, d, 't2', cx, failingLedger);
+  await pending[1];
+  assert.equal(sent.length, 2);
+  assert.equal(v.note.ok, true);
+  assert.match(v.note.text, /Dispatched #7 to t2/);
+  assert.match(v.note.text, /ledger not saved/);
+  assert.match(v.note.text, /disk full/);
+
+  // A failed send is reported and writes no ledger entry.
+  const failingSend = { ...opts, send: async () => { throw new Error('core unavailable'); } };
+  const before = ledger.length;
+  IC.dispatchIssue(v, d, 't3', cx, failingSend);
+  IC.dispatchIssue(v, d, 't3', cx, failingSend);
+  await pending[2];
+  assert.equal(v.note.ok, false);
+  assert.match(v.note.text, /core unavailable/);
+  assert.equal(ledger.length, before);
+});
+
+test('appendDispatchLedger appends JSONL through app home files and fails softly', async () => {
+  const files = {};
+  const IC = load('issuecollab.js', 'appendDispatchLedger', { appHome: () => '/home/app' });
+  const opts = {
+    readTextFile: async (p) => files[p] ?? null,
+    writeTextFile: async (p, text, expected) => {
+      assert.equal(expected, files[p] ?? null);
+      files[p] = text;
+    },
+  };
+  const first = { time: 1, type: 'dispatch', issue: 1 };
+  const ok = await IC.appendDispatchLedger(first, opts);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.path, '/home/app/data/issue-dispatch.jsonl');
+  assert.equal(files[ok.path], JSON.stringify(first) + '\n');
+  await IC.appendDispatchLedger({ ...first, issue: 2 }, opts);
+  assert.deepEqual(files[ok.path].trim().split('\n').map((l) => JSON.parse(l).issue), [1, 2]);
+
+  const denied = await IC.appendDispatchLedger(first, {
+    readTextFile: async () => { throw new Error('access denied'); },
+    writeTextFile: async () => {},
+  });
+  assert.equal(denied.ok, false);
+  assert.match(denied.text, /access denied/);
+  const none = await load('issuecollab.js', 'appendDispatchLedger').appendDispatchLedger(first);
+  assert.equal(none.ok, false);
+});
+
+test('loadMineIssues searches assigned or mentions, caches for a minute and ignores stale replies', async () => {
+  let now = 100000;
+  const calls = [], replies = [], tasks = [];
+  const exec = (cmd, args, opts) => {
+    calls.push([cmd, args, opts]);
+    return new Promise((resolve) => replies.push(resolve));
+  };
+  const IC = load('issuecollab.js', 'loadMineIssues', {
+    exec, Date: { now: () => now }, describeGhError, normalizeIssue, ghFailure,
+  });
+  const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
+  const v = {
+    context: 'ctx', on: null, issueMineScope: 'assigned', issueMineSeq: 0,
+    issueMineLoading: false, issueMine: [], issueMineError: null, issueMineAt: 0,
+  };
+  IC.loadMineIssues(v, cx);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'gh');
+  assert.deepEqual(calls[0][1], [
+    'search', 'issues', '--assignee', '@me', '--state', 'open', '--limit', '50', '--json',
+    'number,title,state,author,labels,assignees,updatedAt,url,repository',
+  ]);
+  assert.equal(calls[0][2].on, null);
+  assert.equal(calls[0][2].timeout, 60000);
+  assert.equal(v.issueMineLoading, true);
+  replies[0]({
+    code: 0,
+    stdout: JSON.stringify([{
+      number: 5, title: 'Mine', state: 'open', author: { login: 'me' }, labels: [],
+      assignees: [{ login: 'me' }], updatedAt: '2026-01-01T00:00:00Z',
+      url: 'https://github.com/acme/app/issues/5', repository: { name: 'app', nameWithOwner: 'acme/app' },
+    }]),
+    stderr: '',
+  });
+  await tasks[0];
+  assert.equal(v.issueMine.length, 1);
+  assert.equal(v.issueMine[0].number, 5);
+  assert.equal(v.issueMine[0].state, 'OPEN');
+  assert.equal(v.issueMine[0].commentCount, 0);
+  assert.equal(v.issueMine[0].repository.nameWithOwner, 'acme/app');
+  assert.equal(v.issueMineAt, 100000);
+  assert.equal(v.issueMineLoading, false);
+  assert.equal(v.issueMineError, null);
+
+  now = 130000;
+  IC.loadMineIssues(v, cx);
+  assert.equal(calls.length, 1, 'fresh cache is reused within FRESH_MS');
+  now = 200000;
+  IC.loadMineIssues(v, cx);
+  assert.equal(calls.length, 2, 'cache expires after FRESH_MS');
+
+  // Switching the scope while a request is in flight must drop the old reply.
+  v.issueMineScope = 'mentions';
+  v.issueMineLoading = false;
+  v.issueMineAt = 0;
+  IC.loadMineIssues(v, cx, true);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2][1].slice(0, 4), ['search', 'issues', '--mentions', '@me']);
+  assert.equal(calls[2][1].includes('--assignee'), false);
+  replies[1]({ code: 0, stdout: JSON.stringify([{ number: 99, title: 'Stale', state: 'open' }]), stderr: '' });
+  await tasks[1];
+  assert.equal(v.issueMine.length, 1, 'stale reply is ignored');
+  assert.equal(v.issueMine[0].number, 5);
+  replies[2]({
+    code: 0,
+    stdout: JSON.stringify([{ number: 8, title: 'Mention', state: 'open', url: 'https://github.com/acme/app/issues/8' }]),
+    stderr: '',
+  });
+  await tasks[2];
+  assert.equal(v.issueMine.length, 1);
+  assert.equal(v.issueMine[0].number, 8);
+
+  // gh failures use describeGhError.
+  v.issueMineScope = 'assigned';
+  v.issueMineAt = 0;
+  v.issueMineLoading = false;
+  IC.loadMineIssues(v, cx, true);
+  replies[calls.length - 1]({ code: 1, stdout: '', stderr: 'To get started with GitHub CLI, please run: gh auth login' });
+  await tasks[tasks.length - 1];
+  assert.match(v.issueMineError, /signed in/i);
+  assert.equal(v.issueMine.length, 0);
+  assert.equal(v.issueMineLoading, false);
+});
+
+test('Issue collaboration bars render under the DOM mock and link chips select issues', () => {
+  const calls = [], clicks = [], smalls = [];
+  const element = new Proxy({}, {
+    get: (_t, key) => key === 'when'
+      ? (condition, build) => condition ? build(element) : element
+      : (...args) => {
+          if (key === 'on_click') clicks.push(args[0]);
+          calls.push([key, ...args]);
+          return element;
+        },
+  });
+  const selected = [];
+  const IC = load('issuecollab.js', 'issueLinksBar', {
+    div: () => element, h_flex: () => element,
+    issueRepoFromUrl, parseTaskProgress, selectIssue: (_v, n) => selected.push(n),
+    confirmAction: () => false, refuse() {},
+  });
+  const t = { accent: '#1', border: '#2', muted: '#3', dim: '#4', hover: '#5', selected: '#6', ansi1: '#7', ansi2: '#8', ansi4: '#9', ansi6: '#a', foreground: '#b' };
+  const d = {
+    number: 5, title: 'T', state: 'OPEN', url: 'https://github.com/acme/app/issues/5',
+    body: 'parent: #1\nblocked by #2\n- [x] #3\n- [ ] #4',
+  };
+  const v = {
+    blocked: () => false,
+    small(id, label, fn, _t, tone, opts) { const b = { id, label, fn, tone, opts }; smalls.push(b); return element; },
+  };
+  assert.equal(IC.issueLinksBar(v, { ...d, body: 'no links here' }, t), null);
+  assert.notEqual(IC.issueLinksBar(v, d, t), null);
+  const texts = calls.filter(([k]) => k === 'child').map(([, text]) => text);
+  for (const label of ['Parent', 'Blocked by', 'Subtasks (1/2)', '#1', '#2', '✓ #3', '#4'])
+    assert.equal(texts.includes(label), true, label);
+  for (const handler of clicks) handler({ stop_propagation() {} }, { notify() {} });
+  assert.deepEqual(selected, [1, 2, 3, 4]);
+
+  const agentsList = [];
+  const IC2 = load('issuecollab.js', 'issueDispatchBar', {
+    div: () => element, h_flex: () => element,
+    agents: () => agentsList,
+    issueRepoFromUrl, parseTaskProgress, selectIssue: () => {},
+    confirmAction: () => false, refuse() {},
+  });
+  calls.length = 0;
+  assert.notEqual(IC2.issueDispatchBar(v, d, t), null);
+  assert.equal(calls.some(([k, text]) => k === 'child' && text === 'No live agents'), true);
+  assert.equal(smalls.map((s) => s.id).includes('gg-issue-dispatch-copy'), true);
+
+  agentsList.push({ address: 't1', name: 'Codex', status: 'idle' }, { address: '', name: 'bad' });
+  smalls.length = 0;
+  calls.length = 0;
+  assert.notEqual(IC2.issueDispatchBar(v, d, t), null);
+  assert.deepEqual(smalls.map((s) => s.id), [
+    'gg-issue-dispatch-target', 'gg-issue-dispatch-send', 'gg-issue-dispatch-copy',
+  ]);
+  assert.equal(smalls[0].label, 'Choose agent');
+  assert.equal(smalls[1].opts.disabled, true);
+  smalls[0].fn({ notify() {} });
+  assert.equal(v.issueDispatchTarget, 't1');
+
+  let copied = null;
+  smalls.find((s) => s.id === 'gg-issue-dispatch-copy').fn({
+    write_to_clipboard: (text) => { copied = text; },
+    timer: { after() {} }, notify() {},
+  });
+  assert.match(copied, /\[github\.com\/acme\/app#5\] T/);
+  assert.equal(v.note.ok, true);
+
+  v.armed = 'issue-dispatch:github.com/acme/app#5:t1';
+  smalls.length = 0;
+  IC2.issueDispatchBar(v, d, t);
+  assert.equal(smalls.find((s) => s.id === 'gg-issue-dispatch-send').label, 'Click again to send to t1');
+});
+
+test('Issues toolbar shows the Mine scope controls and reloads the cross-repo inbox', () => {
+  const buttons = [];
+  const element = new Proxy({}, {
+    get: (_t, key) => key === 'w' ? () => element : (...args) => { buttons.push([key, ...args]); return element; },
+  });
+  const mineLoads = [], repoLoads = [];
+  const exec = async (cmd, args) => { repoLoads.push([cmd, args]); return { code: 0, stdout: '[]', stderr: '' }; };
+  const I = load('issues.js', 'issuesToolbar', {
+    ago, div: () => ({ flex_1: () => ({}) }), exec,
+    clearIssueWrites: () => {}, clearIssueCollab: () => {},
+    resetIssueCollab: () => {}, initIssueCollab: () => {},
+    loadMineIssues: (...args) => mineLoads.push(args),
+    issueLinksBar: () => null, issueDispatchBar: () => null,
+  });
+  const v = {
+    issueScope: 'repo', issueMineScope: 'assigned', issueMine: [], issues: [],
+    issueState: 'open', issueLabel: null, issueAssignee: null, issueLoading: false, issueMineLoading: false,
+    issueMineAt: 0, issueMineSeq: 0, issueMineError: null, root: '/repo', on: null, context: 'c1',
+    issueSeq: 0, issueAt: 0, issueKey: null, issueSearch: {}, armSeq: 0, armed: null,
+    ctx: () => 'c1',
+    button(id, label, fn, t, opts) { return { id, label, fn, opts }; },
+    field(id, state, t) { return { id, field: true, w: () => ({ id }) }; },
+  };
+  const cx = { notify() {}, spawn(fn) { return fn(this); } };
+  let toolbar = I.issuesToolbar(v, {});
+  let ids = toolbar.map((x) => x.id).filter(Boolean);
+  assert.deepEqual(ids.slice(0, 2), ['gg-issue-scope-repo', 'gg-issue-scope-mine']);
+  assert.equal(ids.includes('gg-issue-state-open'), true);
+  toolbar.find((x) => x.id === 'gg-issue-scope-mine').fn(cx);
+  assert.equal(v.issueScope, 'mine');
+  assert.equal(mineLoads.length, 1);
+  assert.equal(mineLoads[0][0], v);
+  toolbar = I.issuesToolbar(v, {});
+  ids = toolbar.map((x) => x.id).filter(Boolean);
+  assert.equal(ids.includes('gg-issue-state-open'), false);
+  assert.equal(ids.includes('gg-issue-mine-assigned'), true);
+  assert.equal(ids.includes('gg-issue-mine-mentions'), true);
+  toolbar.find((x) => x.id === 'gg-issue-mine-mentions').fn(cx);
+  assert.equal(v.issueMineScope, 'mentions');
+  assert.equal(mineLoads.length, 2);
+  assert.equal(mineLoads[1][2], true, 'scope change force-reloads');
+  toolbar.find((x) => x.id === 'gg-issue-reload').fn(cx);
+  assert.equal(mineLoads.length, 3);
+  toolbar.find((x) => x.id === 'gg-issue-scope-repo').fn(cx);
+  assert.equal(v.issueScope, 'repo');
+  assert.equal(repoLoads.length, 1);
+});
+
+test('Selecting a Mine issue reads its detail with the repository from its URL', async () => {
+  const calls = [];
+  let reply = { code: 0, stdout: JSON.stringify({ number: 8, title: 'Other', body: '', comments: [] }), stderr: '' };
+  const exec = async (cmd, args, opts) => {
+    calls.push([cmd, args, opts]);
+    return reply;
+  };
+  const I = load('issues.js', 'selectIssue', {
+    exec, ago, clearIssueWrites: () => {}, clearIssueCollab: () => {}, resetIssueCollab: () => {},
+    issueLinksBar: () => null, issueDispatchBar: () => null, loadMineIssues: () => {},
+  });
+  const tasks = [];
+  const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
+  const mine = [
+    { number: 8, title: 'Other', state: 'OPEN', url: 'https://github.com/other/repo/issues/8' },
+    { number: 8, title: 'Here', state: 'OPEN', url: 'https://github.com/acme/app/issues/8' },
+  ];
+  const v = { root: '/repo', context: 'ctx', on: null, issueScope: 'mine', issueMine: mine, issues: [] };
+  I.selectIssue(v, 8, cx, mine[0]);
+  await tasks[0];
+  assert.deepEqual(calls[0][1], [
+    'issue', 'view', '8', '--repo', 'github.com/other/repo', '--json',
+    'number,title,state,body,author,labels,assignees,createdAt,updatedAt,url,comments',
+  ]);
+  assert.equal(v.issueSel, 8);
+  assert.equal(v.issueSelSlug, 'github.com/other/repo');
+  assert.equal(v.issueDetail.title, 'Other');
+
+  // The same number in another repository is a different selection.
+  I.selectIssue(v, 8, cx, mine[1]);
+  await tasks[1];
+  assert.equal(v.issueSel, 8);
+  assert.equal(v.issueSelSlug, 'github.com/acme/app');
+  assert.equal(calls[1][1].includes('github.com/acme/app'), true);
+  assert.equal(v.issueDetail.title, 'Other');
+
+  // Clicking the already open issue again closes the detail.
+  I.selectIssue(v, 8, cx, mine[1]);
+  assert.equal(v.issueSel, null);
+  assert.equal(calls.length, 2);
 });

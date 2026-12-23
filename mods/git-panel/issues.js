@@ -16,6 +16,14 @@ import {
   issueActionBar,
   issueCommentComposer,
 } from "./issuewrites.js";
+import {
+  initIssueCollab,
+  resetIssueCollab,
+  clearIssueCollab,
+  issueLinksBar,
+  issueDispatchBar,
+  loadMineIssues,
+} from "./issuecollab.js";
 
 const LIST_FIELDS = "number,title,state,author,labels,assignees,updatedAt,comments,url";
 const VIEW_FIELDS = "number,title,state,body,author,labels,assignees,createdAt,updatedAt,url,comments";
@@ -202,7 +210,22 @@ export function describeGhError(error) {
   return text;
 }
 
-function ghFailure(r) {
+const slugOf = (url) => {
+  const repo = issueRepoFromUrl(url);
+  return repo ? `${repo.host}/${repo.owner}/${repo.repo}` : "";
+};
+
+// The repository's short name (`owner/repo`) for the cross-repository Mine list, taken from the
+// search result's `repository` field when present and from the issue URL otherwise.
+function repoLabel(issue) {
+  const r = issue?.repository;
+  if (typeof r === "string" && r) return r;
+  if (typeof r?.nameWithOwner === "string" && r.nameWithOwner) return r.nameWithOwner;
+  const repo = issueRepoFromUrl(issue?.url);
+  return repo ? `${repo.owner}/${repo.repo}` : "";
+}
+
+export function ghFailure(r) {
   const raw = String(r?.stderr || r?.stdout || "").trim();
   return raw.split(/\r?\n/).slice(-3).join("\n") || `gh exited with ${r?.code ?? "error"}`;
 }
@@ -212,7 +235,10 @@ function ghFailure(r) {
 
 function clearIssue(v) {
   clearIssueWrites(v);
+  clearIssueCollab(v);
   v.issueSel = null;
+  v.issueSelSlug = null;
+  v.issueSelItem = null;
   v.issueDetail = null;
   v.issueDetailLoading = false;
   v.issueExpandedQuotes = {};
@@ -232,6 +258,7 @@ export function resetIssues(v) {
   v.issueAssignee = null;
   v.issueQuery = "";
   v.issueSearch?.set_value?.("");
+  resetIssueCollab(v);
   clearIssue(v);
 }
 
@@ -243,10 +270,11 @@ export function initIssues(v) {
     cx.notify();
   });
   initIssueWrites(v);
+  initIssueCollab(v);
   resetIssues(v);
 }
 
-function normalizeIssue(raw) {
+export function normalizeIssue(raw) {
   const { comments: rawComments, ...rest } = raw ?? {};
   return {
     ...rest,
@@ -305,6 +333,8 @@ export function cycleIssueFilter(v, field, values, cx) {
 }
 
 export function loadIssues(v, cx, force = false) {
+  // In the cross-repository Mine scope the Issues tab lists `gh search issues` instead.
+  if (v.issueScope === "mine") return loadMineIssues(v, cx, force);
   if (v.issueLoading || !v.root) return;
   const state = v.issueState,
     context = v.context,
@@ -351,34 +381,52 @@ export function loadIssues(v, cx, force = false) {
   cx.notify();
 }
 
-export function selectIssue(v, number, cx) {
-  if (v.issueSel === number) {
+function findIssueItem(v, number) {
+  const lists = v.issueScope === "mine" ? [v.issueMine, v.issues] : [v.issues, v.issueMine];
+  for (const list of lists) {
+    const hit = Array.isArray(list) ? list.find((x) => x?.number === number) : null;
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function selectIssue(v, number, cx, item = null) {
+  const known = item ?? findIssueItem(v, number);
+  const slug = slugOf(known?.url);
+  if (v.issueSel === number && (v.issueSelSlug ?? "") === slug) {
     clearIssue(v);
     cx.notify();
     return;
   }
   clearIssue(v);
   v.issueSel = number;
-  readIssue(v, number, cx);
+  v.issueSelSlug = slug;
+  v.issueSelItem = known ?? null;
+  readIssue(v, number, cx, false, known);
   cx.notify();
 }
 
 // Reads one issue's detail into `v.issueDetail` (only while it is still the selected one). The
 // repository comes from the issue's URL when there is one, so a number from another repository
 // cannot be read by mistake. With `keep` the detail already shown stays until the new one arrives.
-function readIssue(v, number, cx, keep = false) {
+function readIssue(v, number, cx, keep = false, item = null) {
   const context = v.context,
     root = v.root,
     on = v.on;
-  const item = v.issues.find((x) => x.number === number);
-  const repo = issueRepoFromUrl(item?.url);
+  const known = item ?? v.issueSelItem ?? findIssueItem(v, number);
+  const repo = issueRepoFromUrl(known?.url);
+  const slug = repo ? `${repo.host}/${repo.owner}/${repo.repo}` : "";
   const args = ["issue", "view", String(number)];
   if (repo) args.push("--repo", `${repo.host}/${repo.owner}/${repo.repo}`);
   args.push("--json", VIEW_FIELDS);
   const seq = ++v.issueDetailSeq;
   v.issueDetailLoading = true;
   if (!keep) v.issueDetail = null;
-  const same = () => v.issueDetailSeq === seq && v.issueSel === number && v.context === context;
+  const same = () =>
+    v.issueDetailSeq === seq &&
+    v.issueSel === number &&
+    (v.issueSelSlug ?? "") === slug &&
+    v.context === context;
   cx.spawn(async (cx) => {
     try {
       const r = await exec("gh", args, { cwd: root, on, timeout: 60000 });
@@ -401,7 +449,7 @@ function readIssue(v, number, cx, keep = false) {
 // Re-reads the selected issue's detail (issuewrites.js calls this after a successful write).
 export function loadIssueDetail(v, number, cx, force = false) {
   if (v.issueSel !== number) return;
-  readIssue(v, number, cx, Boolean(force));
+  readIssue(v, number, cx, Boolean(force), v.issueSelItem ?? null);
 }
 
 function toggleIssueQuotes(v, index, cx) {
@@ -454,15 +502,89 @@ function section(title, t) {
   return div().flex_none().pt(6).text_size(12).text_color(t.dim).font_semibold().child(title.toUpperCase());
 }
 
+function toggleIssueScope(v, scope, cx) {
+  const next = scope === "mine" ? "mine" : "repo";
+  if (v.issueScope === next) return;
+  v.issueScope = next;
+  v.issueLabel = null;
+  v.issueAssignee = null;
+  clearIssue(v);
+  if (next === "mine") loadMineIssues(v, cx, false);
+  else loadIssues(v, cx, false);
+  cx.notify();
+}
+
+function toggleIssueMineScope(v, scope, cx) {
+  const next = scope === "mentions" ? "mentions" : "assigned";
+  if (v.issueMineScope === next) return;
+  v.issueMineScope = next;
+  v.issueMine = [];
+  v.issueMineError = null;
+  v.issueMineAt = 0;
+  // Invalidate a Mine read still in flight for the previous scope.
+  v.issueMineSeq = (v.issueMineSeq ?? 0) + 1;
+  v.issueMineLoading = false;
+  clearIssue(v);
+  loadMineIssues(v, cx, true);
+  cx.notify();
+}
+
 export function issuesToolbar(v, t) {
-  const facets = collectFacets(v.issues);
+  const mineMode = v.issueScope === "mine";
+  // The scope switch appears once the collaboration state is initialized (initIssueCollab).
+  const hasCollab = v.issueScope === "repo" || v.issueScope === "mine";
+  const source = mineMode ? (Array.isArray(v.issueMine) ? v.issueMine : []) : v.issues;
+  const facets = collectFacets(source);
+  const scopeButtons = hasCollab
+    ? [
+        v.button("gg-issue-scope-repo", "Repo", (cx) => toggleIssueScope(v, "repo", cx), t, {
+          tone: mineMode ? null : t.accent,
+          icon: "issue",
+          tip: "Issues of this repository",
+        }),
+        v.button("gg-issue-scope-mine", "Mine", (cx) => toggleIssueScope(v, "mine", cx), t, {
+          tone: mineMode ? t.accent : null,
+          icon: "issue",
+          tip: "Issues assigned to you or mentioning you, across repositories",
+        }),
+      ]
+    : [];
+  const mineButtons = mineMode
+    ? [
+        v.button(
+          "gg-issue-mine-assigned",
+          "Assigned",
+          (cx) => toggleIssueMineScope(v, "assigned", cx),
+          t,
+          {
+            tone: v.issueMineScope === "mentions" ? null : t.accent,
+            tip: "Show issues assigned to you",
+          },
+        ),
+        v.button(
+          "gg-issue-mine-mentions",
+          "Mentions",
+          (cx) => toggleIssueMineScope(v, "mentions", cx),
+          t,
+          {
+            tone: v.issueMineScope === "mentions" ? t.accent : null,
+            tip: "Show issues mentioning you",
+          },
+        ),
+      ]
+    : [];
+  const stateButtons = mineMode
+    ? []
+    : ISSUE_STATES.map(([state, label]) =>
+        v.button(`gg-issue-state-${state}`, label, (cx) => setIssueState(v, state, cx), t, {
+          tone: v.issueState === state ? t.accent : null,
+          icon: "issue",
+        }),
+      );
   return [
-    ...ISSUE_STATES.map(([state, label]) =>
-      v.button(`gg-issue-state-${state}`, label, (cx) => setIssueState(v, state, cx), t, {
-        tone: v.issueState === state ? t.accent : null,
-        icon: "issue",
-      }),
-    ),
+    ...scopeButtons,
+    ...stateButtons,
+    ...mineButtons,
     ...(facets.labels.length
       ? [
           v.button(
@@ -487,18 +609,29 @@ export function issuesToolbar(v, t) {
       : []),
     v.field("gg-issue-search", v.issueSearch, t).w(180),
     div().flex_1(),
-    v.button("gg-issue-reload", "Reload", (cx) => loadIssues(v, cx, true), t, {
-      disabled: v.issueLoading || !v.root,
-      icon: "reload",
-    }),
+    v.button(
+      "gg-issue-reload",
+      "Reload",
+      (cx) => (mineMode ? loadMineIssues(v, cx, true) : loadIssues(v, cx, true)),
+      t,
+      {
+        disabled: mineMode ? Boolean(v.issueMineLoading) : v.issueLoading || !v.root,
+        icon: "reload",
+      },
+    ),
   ];
 }
 
-function issueRow(v, issue, t) {
+function issueRow(v, issue, t, mineMode = false) {
   const labels = labelNames(issue).slice(0, 2);
   const comments = Number.isFinite(issue.commentCount) ? issue.commentCount : 0;
+  const slug = slugOf(issue.url);
+  const selected = v.issueSel === issue.number && (v.issueSelSlug == null || v.issueSelSlug === slug);
+  const rowId = mineMode
+    ? `gg-issue-${slug.replace(/[^A-Za-z0-9]+/g, "-") || "repo"}-${issue.number}`
+    : `gg-issue-${issue.number}`;
   return h_flex()
-    .id(`gg-issue-${issue.number}`)
+    .id(rowId)
     .w_full()
     .h(ROW)
     .flex_none()
@@ -506,9 +639,20 @@ function issueRow(v, issue, t) {
     .gap(8)
     .items_center()
     .cursor_pointer()
-    .when(v.issueSel === issue.number, (e) => e.bg(t.selected))
+    .when(selected, (e) => e.bg(t.selected))
     .hover((s) => s.bg(t.hover))
     .child(div().w(52).flex_none().text_color(t.dim).child(`#${issue.number}`))
+    .when(mineMode, (e) =>
+      e.child(
+        div()
+          .w(140)
+          .flex_none()
+          .truncate()
+          .text_size(12)
+          .text_color(t.muted)
+          .child(repoLabel(issue) || "unknown repo"),
+      ),
+    )
     .child(div().flex_1().min_w(0).truncate().child(issue.title))
     .child(stateChip(issue.state, t))
     .children(labels.map((name) => chip(name, t.muted, t, 110)))
@@ -606,6 +750,8 @@ function detailBody(v, d, t, mono, item, height = BODY_H) {
   const comments = chronologicalComments(d.comments);
   const url = String(d.url ?? item?.url ?? "");
   const author = asLogin(d.author);
+  const links = issueLinksBar(v, d, t);
+  const dispatch = issueDispatchBar(v, d, t);
   return v_flex()
     .id("gg-issue-detail")
     .min_w(0)
@@ -683,6 +829,8 @@ function detailBody(v, d, t, mono, item, height = BODY_H) {
           .children(assignees.map((login) => chip(`@${login}`, t.ansi6, t, 140))),
       ),
     )
+    .when(Boolean(links), (e) => e.child(links))
+    .when(Boolean(dispatch), (e) => e.child(dispatch))
     .child(section("Description", t))
     .when(Boolean(body), (e) =>
       e.child(
@@ -701,7 +849,7 @@ function detailBody(v, d, t, mono, item, height = BODY_H) {
 
 function detailPanel(v, t, mono) {
   const d = v.issueDetail,
-    item = v.issues.find((x) => x.number === v.issueSel);
+    item = v.issueSelItem ?? findIssueItem(v, v.issueSel);
   const head = h_flex()
     .h(HEAD_H)
     .flex_none()
@@ -743,21 +891,40 @@ function detailPanel(v, t, mono) {
 }
 
 export function issuesPanel(v, t, mono) {
-  const items = filterIssues(v.issues, {
+  const mineMode = v.issueScope === "mine";
+  const source = mineMode
+    ? Array.isArray(v.issueMine)
+      ? v.issueMine
+      : []
+    : Array.isArray(v.issues)
+      ? v.issues
+      : [];
+  const items = filterIssues(source, {
     query: v.issueQuery,
     label: v.issueLabel,
     assignee: v.issueAssignee,
   });
   const filtering = Boolean(String(v.issueQuery ?? "").trim() || v.issueLabel || v.issueAssignee);
+  const listError = mineMode ? v.issueMineError : v.issueError;
+  const listLoading = mineMode ? v.issueMineLoading : v.issueLoading;
   const empty =
-    v.issueError ??
-    (!v.root
-      ? "Not a git repository"
-      : v.issueLoading && !v.issues.length
+    listError ??
+    (mineMode
+      ? listLoading && !source.length
         ? "Loading issues…"
         : filtering
           ? "No matching issues"
-          : `No ${v.issueState} issues`);
+          : v.issueMineScope === "mentions"
+            ? "No issues mentioning you"
+            : "No issues assigned to you"
+      : !v.root
+        ? "Not a git repository"
+        : listLoading && !source.length
+          ? "Loading issues…"
+          : filtering
+            ? "No matching issues"
+            : `No ${v.issueState} issues`);
+  const rowKey = (issue) => (mineMode ? `${slugOf(issue.url)}#${issue.number}` : String(issue.number));
   return v_flex()
     .flex_1()
     .min_h(0)
@@ -771,16 +938,22 @@ export function issuesPanel(v, t, mono) {
             "gg-issues",
             items.length,
             ROW,
-            (i) => String(items[i].number),
-            (range) => items.slice(range.start, range.end).map((issue) => issueRow(v, issue, t)),
+            (i) => rowKey(items[i]),
+            (range) => items.slice(range.start, range.end).map((issue) => issueRow(v, issue, t, mineMode)),
           )
             .size_full()
             .on_item_click((key, cx) => {
-              if (!v.blocked()) selectIssue(v, Number(key), cx);
+              if (v.blocked?.() ?? false) return;
+              if (mineMode) {
+                const item = items.find((x) => rowKey(x) === key);
+                if (item) selectIssue(v, item.number, cx, item);
+              } else {
+                selectIssue(v, Number(key), cx);
+              }
             }),
         )
         .child(Scrollbar.vertical("gg-issues").viewport_from_layout().absolute().inset_0())
-        .when(!items.length, (e) => e.child(v.emptyState(empty, v.issueError ? t.ansi1 : t.dim, t))),
+        .when(!items.length, (e) => e.child(v.emptyState(empty, listError ? t.ansi1 : t.dim, t))),
     )
     .when(v.issueSel !== null, (e) => e.child(detailPanel(v, t, mono)));
 }
