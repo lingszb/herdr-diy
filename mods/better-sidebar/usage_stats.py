@@ -785,7 +785,11 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
         "app_type, provider_id, model, data_source, input_token_semantics AS sem" + variants + ", "
         "COUNT(*) AS requests, "
         "COALESCE(SUM(CASE WHEN status_code = 200 THEN 1 ELSE 0 END), 0) AS success, "
-        "COALESCE(SUM(input_tokens), 0) AS input_tokens, "
+        # For inclusive inputs, SUM(max(input, cache)) - SUM(cache)
+        # equals SUM(max(0, input - cache)) within each semantics group.
+        "SUM(CASE WHEN input_token_semantics = 1 THEN "
+        "MAX(COALESCE(input_tokens, 0), COALESCE(cache_read_tokens, 0)) "
+        "ELSE COALESCE(input_tokens, 0) END) AS input_tokens, "
         "COALESCE(SUM(output_tokens), 0) AS output_tokens, "
         "COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens, "
         "COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens, "
@@ -1158,7 +1162,8 @@ def collect(window, db_path=None, previous_fingerprint=None, now=None, app=None,
         path, window, today, app_filters, fp_start, fp_end,
         detail_only=detail_only, recap=bool(recap), hourly=bool(hourly), now_bucket=now_bucket,
     )
-    if previous_fingerprint and previous_fingerprint == fingerprint:
+    # Recap also reads Codex and Claude metadata outside the usage DB.
+    if not recap and previous_fingerprint and previous_fingerprint == fingerprint:
         return {'unchanged': True, 'fingerprint': fingerprint}
 
     conn = None

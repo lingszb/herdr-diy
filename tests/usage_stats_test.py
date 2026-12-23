@@ -980,6 +980,17 @@ class UsageStatsTest(unittest.TestCase):
         self.assertEqual(date_only_a['fingerprint'], date_only_b['fingerprint'])
         self.assertNotIn('detail_only', date_only_a)
 
+    def test_inclusive_input_is_clamped_per_request_before_grouping(self):
+        conn = self.make_db()
+        self.add_log(conn, NOW, semantics=1, input_tokens=10, cache_read=20)
+        self.add_log(conn, NOW, semantics=1, input_tokens=100, cache_read=0)
+        conn.commit()
+
+        result = self.collect('today', hourly=True)
+        self.assertEqual(result['totals']['uncached_input_tokens'], 100)
+        self.assertEqual(result['totals']['total_input_tokens'], 120)
+        self.assertEqual(result['hourly'][0]['uncached_input_tokens'], 100)
+
     def test_recap_is_opt_in_and_degrades_independently(self):
         conn = self.make_db()
         self.add_log(conn, NOW, app='claude', input_tokens=10)
@@ -1010,11 +1021,12 @@ class UsageStatsTest(unittest.TestCase):
                                       int(datetime(2026, 12, 22, 10, 0).timestamp())])
             self.assertEqual(apps, ['codex'])
 
-            # Fingerprint includes the recap switch (caller-cached hit skips SQL).
+            # Session metadata can change without changing the usage DB.
             self.assertNotEqual(result['fingerprint'], plain['fingerprint'])
-            cached = self.collect('custom', start_date='2026-12-22T10:00', end_date='now', app='codex',
-                                  recap=True, previous_fingerprint=result['fingerprint'])
-            self.assertEqual(cached, {'unchanged': True, 'fingerprint': result['fingerprint']})
+            FakeModule.collect_recap = staticmethod(lambda *_: {'status': 'ok', 'headline': 'updated'})
+            refreshed = self.collect('custom', start_date='2026-12-22T10:00', end_date='now', app='codex',
+                                     recap=True, previous_fingerprint=result['fingerprint'])
+            self.assertEqual(refreshed['recap']['headline'], 'updated')
             without_fake = self.collect('custom', start_date='2026-12-22T10:00', end_date='now',
                                         app='codex', recap=False, previous_fingerprint=result['fingerprint'])
             self.assertNotIn('unchanged', without_fake)
@@ -1085,8 +1097,7 @@ class UsageStatsTest(unittest.TestCase):
                     '--fingerprint', data['fingerprint']],
             capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
         )
-        self.assertEqual(json.loads(fp_proc.stdout),
-                         {'unchanged': True, 'fingerprint': data['fingerprint']})
+        self.assertEqual(json.loads(fp_proc.stdout)['recap'], data['recap'])
 
         sibling.write_text('def collect_recap(conn, where, params, apps):\n'
                            '    raise RuntimeError("boom")\n', encoding='utf-8')
