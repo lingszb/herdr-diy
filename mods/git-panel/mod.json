@@ -6,7 +6,7 @@
       "title": "Git panel",
       "command": "mod.open",
       "args": { "name": "git-panel" },
-      "words": "git graph branches tags stashes pull requests config"
+      "words": "git graph branches tags stashes pull requests issues config"
     }
   ]
 }

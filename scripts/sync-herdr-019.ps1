@@ -116,6 +116,8 @@ $helpers = @(
     'mods/better-sidebar/icons/grip-vertical.svg'
     'mods/files-icons-markdown/repo-status.js'
     'mods/better-changes/repo-status.js'
+    'mods/git-panel/issues.js'
+    'mods/git-panel/issue.svg'
 )
 # Update only the upstream metadata fields. Keep installed settings and overlay sizes.
 $metadata = @{}

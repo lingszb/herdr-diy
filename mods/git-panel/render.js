@@ -3,6 +3,7 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { theme, settings } from "herdr";
 import { prChip, prPanel, prToolbar } from "./prs.js";
+import { issuesPanel, issuesToolbar } from "./issues.js";
 import { configPanel, configToolbar } from "./config.js";
 import { refsPanel, refsToolbar } from "./refs.js";
 import { ROW, ABORT, alpha } from "./shared.js";
@@ -31,6 +32,7 @@ function tabsRow(v, t) {
         .child(tabButton(v, "gg-tab-graph", "Graph", "graph", t, "graph"))
         .child(tabButton(v, "gg-tab-refs", "Refs", "refs", t, "branch"))
         .child(tabButton(v, "gg-tab-prs", "Pull requests", "prs", t, "pr"))
+        .child(tabButton(v, "gg-tab-issues", "Issues", "issues", t, "issue"))
         .child(tabButton(v, "gg-tab-config", "Config", "config", t, "settings")),
     );
 }
@@ -103,6 +105,7 @@ function toolbarRow(v, t) {
     .border_color(t.border)
     .when(v.tab === "graph", (e) => graphControls(v, t, e))
     .when(v.tab === "prs", (e) => e.children(prToolbar(v, t)))
+    .when(v.tab === "issues", (e) => e.children(issuesToolbar(v, t)))
     .when(v.tab === "refs", (e) => e.children(refsToolbar(v, t)))
     .when(v.tab === "config", (e) => e.children(configToolbar(v, t)));
 }
@@ -279,6 +282,7 @@ export function renderPanel(v, cx) {
       (e) => e.child(progressBanner(v, t)))
     .when(graph, (e) => e.child(commitList(v, t)))
     .when(v.tab === "prs", (e) => e.child(prPanel(v, t, mono)))
+    .when(v.tab === "issues", (e) => e.child(issuesPanel(v, t, mono)))
     .when(v.tab === "refs", (e) => e.child(refsPanel(v, t, mono)))
     .when(v.tab === "config", (e) => e.child(configPanel(v, t, mono)))
     .when(graph && v.more, (e) => e.child(moreBar(v, t)))
