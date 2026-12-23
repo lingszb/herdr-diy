@@ -158,6 +158,7 @@ function harness({ response = okData(), active = "usage", hidden = false, winAct
   });
   loadView("views/find-node.js");
   loadView("views/usage-charts.js");
+  loadView("views/agent-icons.js");
   loadView("views/usage.js");
   const mod = new vmContext.Usage();
   mod.init({}, c);
@@ -506,7 +507,7 @@ test("the Agents heading no longer duplicates the Usage shortcut now that the ta
 });
 
 test("agents dropdown keeps a stable candidate order and lists extra data apps alphabetically", async () => {
-  const metaOrder = ["claude", "claude-desktop", "codex", "gemini", "grokbuild", "openclaw", "mcode", "kimi", "dsh", "qoder", "agy", "copilot", "workbuddy", "codebuddy", "zcode"];
+  const metaOrder = ["claude", "claude-desktop", "codex", "gemini", "grokbuild", "opencode", "openclaw", "hermes", "pi", "mcode", "kimi", "dsh", "qoder", "agy", "omp", "copilot", "workbuddy", "codebuddy", "zcode"];
   const data = okData();
   data.available_apps = ["zz-extra", "codex", "aa-extra", "claude", "zz-extra", ...metaOrder];
   data.by_app = [
@@ -541,7 +542,7 @@ test("agents dropdown keeps a stable candidate order and lists extra data apps a
 });
 
 test("agentOptions keeps APP_META order then sorts extra apps", () => {
-  const metaOrder = ["claude", "claude-desktop", "codex", "gemini", "grokbuild", "openclaw", "mcode", "kimi", "dsh", "qoder", "agy", "copilot", "workbuddy", "codebuddy", "zcode"];
+  const metaOrder = ["claude", "claude-desktop", "codex", "gemini", "grokbuild", "opencode", "openclaw", "hermes", "pi", "mcode", "kimi", "dsh", "qoder", "agy", "omp", "copilot", "workbuddy", "codebuddy", "zcode"];
   const direct = Array.from(vmContext.agentOptions(
     { available_apps: ["zz", "b", "a", "claude", ...metaOrder.slice(1)], by_app: [{ app_type: "c" }, { app_type: "codex" }] },
     ["a"],
@@ -820,4 +821,43 @@ test("recap is opt-in and expands a project into its matching sessions", async (
   click("usage-recap");
   assert.equal(state.execCalls.length, 2);
   assert.equal(find(mod.render(), "usage-projects"), undefined);
+});
+
+test("Token usage requests hours only on demand, moves through active days and reuses data", async () => {
+  const { mod, state, cx: c } = harness();
+  await flush();
+  assert.ok(!state.execCalls[0].args.includes("--hourly"));
+  const click = id => find(mod.render(), id).handlers.click({}, c);
+  state.responses.push({ ...okData(), hourly: [
+    { hour: "2026-12-19 16:00", uncached_input_tokens: 10, output_tokens: 25, requests: 1 },
+    { hour: "2026-12-22 03:00", cache_read_tokens: 75, cache_creation_tokens: 15, requests: 2 },
+  ], hourly_truncated: true });
+  click("usage-hour");
+  await flush();
+  assert.ok(state.execCalls.at(-1).args.includes("--hourly"));
+  assert.match(text(find(mod.render(), "usage-hours")), /90 tok.*03:00.*168/);
+  click("usage-prev-hour-day");
+  assert.match(text(find(mod.render(), "usage-hours")), /35 tok.*16:00/);
+  click("usage-day");
+  assert.ok(find(mod.render(), "usage-section-trend"));
+  click("usage-hour");
+  assert.equal(state.execCalls.length, 2);
+});
+
+test("Logs show TTFT, generation speed and cache hit, including unavailable and estimated values", async () => {
+  const data = okData();
+  Object.assign(data.recent_logs[0], {ttft_ms: 250, output_tps: 135.56, cache_hit_rate: 0.9999, source: "proxy"});
+  Object.assign(data.recent_logs[1], {ttft_ms: null, first_token_ms: null, output_tps: 52, cache_hit_rate: null, source: "codex_session"});
+  const { mod } = harness({ response: data });
+  await flush();
+  assert.match(text(find(mod.render(), "usage-log-metrics-0")), /TTFT 250ms Output 135.6 tok\/s Cache hit 99.9%/);
+  assert.match(text(find(mod.render(), "usage-log-metrics-1")), /TTFT — Output ≈52.0 tok\/s Cache hit —/);
+});
+
+test("all registered agent icons exist and sync", () => {
+  const sync = fs.readFileSync(path.join(runtime, "../../scripts/sync-herdr-019.ps1"), "utf8");
+  for (const meta of Object.values(vmContext.APP_META)) {
+    assert.ok(fs.existsSync(path.join(runtime, "../..", meta.icon)), meta.icon);
+    assert.ok(sync.includes(meta.icon), meta.icon);
+  }
 });

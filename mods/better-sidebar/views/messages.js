@@ -4,6 +4,7 @@ import { agents, appHome, checking, exec, hc, layout, openOverlay, pickFiles, ru
 import { inspectAgent, sendToAgent } from "../transport.js";
 import { A2A_REV_KEY, buildThreads, cachedA2ARecords, clearA2ALog, detectReview, extractFileRefs, loadA2ALog, resolveFilePath, scanAndPersistA2A, watchA2A } from "./a2a.js";
 import { findNode } from "./find-node.js";
+import * as agentIcons from "./agent-icons.js";
 
 const kinds = {
   submitted: "Submitted", unconfirmed: "Unconfirmed", received: "Received", final: "Final report",
@@ -47,12 +48,16 @@ export function mergeHistory(previous, batch) {
   return files;
 }
 
-function button(id, label, fn, t, active = false, disabled = false) {
+function button(id, label, fn, t, active = false, disabled = false, iconApp = undefined) {
   const color = disabled ? t.dim : active ? t.accent : t.muted;
-  return div().id("msg-" + id).flex_none().rounded(6).px(7).py(4).text_size(11.5)
+  const hasIcon = iconApp !== undefined;
+  const ic = hasIcon ? agentIcon(iconApp, 12, t) : null;
+  return div().id("msg-" + id).flex_none().rounded(6).px(5).py(4).text_size(11)
+    .when(hasIcon, el => el.flex().items_center().gap(3))
     .accessibility_label(label).text_color(color).bg(active ? t.accent + "18" : t.chrome)
     .when(!disabled, el => el.cursor_pointer().hover(s => s.bg(t.hover))
-      .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); })).child(label);
+      .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); }))
+    .when(Boolean(ic), el => el.child(ic)).child(label);
 }
 
 function badge(text, color, bg) {
@@ -84,6 +89,57 @@ function shortClock(ms) {
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map(pad).join(":");
 }
 
+// Agent types with their own icon in the filter row. Icons come from the shared agentGlyph;
+// any other known CC Switch app type gets a chip when records mention it.
+export const AGENT_TYPES = [
+  { app: "claude-code", glyphApp: "claude", key: "claude", label: "Claude", name: "Claude Code" },
+  { app: "codex", glyphApp: "codex", key: "codex", label: "Codex", name: "Codex" },
+  { app: "agy", glyphApp: "agy", key: "agy", label: "Antigravity", name: "Antigravity" },
+  { app: "gemini", glyphApp: "gemini", key: "gemini", label: "Gemini", name: "Gemini CLI" },
+  { app: "openclaw", glyphApp: "openclaw", key: "openclaw", label: "OpenClaw", name: "OpenClaw" },
+];
+const AGENT_ALIASES = [
+  [/^claude(?:[-_ ]?code)?$/, "claude-code"],
+  [/^codex(?:[-_ ]?cli)?$/, "codex"],
+  [/^(?:agy|antigravity)$/, "agy"],
+  [/^gemini(?:[-_ ]?cli)?$/, "gemini"],
+  [/^openclaw$/, "openclaw"],
+];
+export function agentType(raw) {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase().replace(/\.exe$/, "") : "";
+  if (!s) return null;
+  for (const [re, app] of AGENT_ALIASES) if (re.test(s)) return app;
+  // Accept any other app type the shared glyph table knows, using its own name as key.
+  return Object.prototype.hasOwnProperty.call(agentIcons.APP_META, s) ? s : null;
+}
+
+// Map a record's spawn template / agent metadata / terminal program onto an agent type.
+function recordAgent(m) {
+  return agentType(m?.template) ?? agentType(m?.app) ?? agentType(m?.program) ?? agentType(m?.source);
+}
+
+function terminalApp(term) {
+  if (!term) return null;
+  const argv0 = Array.isArray(term.argv) && typeof term.argv[0] === "string" ? term.argv[0].split(/[\\/]/).pop() : null;
+  return agentType(term.report?.app) ?? agentType(term.status?.app) ?? agentType(term.app) ?? agentType(term.template) ?? agentType(term.program?.key) ?? agentType(term.program?.name)
+    ?? agentType(term.program?.agent) ?? agentType(argv0) ?? agentType(term.name);
+}
+
+// The agent glyph from ./agent-icons.js, or a generic glyph when it is unavailable.
+export function glyph(app, size, t) {
+  const a = typeof app === "string" ? app : null;
+  try {
+    const el = agentIcons.agentGlyph?.(a, size, t);
+    if (el) return el;
+  } catch {}
+  return div().flex_none().text_size(Math.max(9, (size || 12) - 2)).text_color(t?.dim ?? t?.muted).child("•");
+}
+
+function agentIcon(app, size, t) {
+  const el = glyph(app, size, t);
+  return el ? div().flex_none().items_center().justify_center().child(el) : null;
+}
+
 function partyName(id, label) {
   return label && label !== id ? `${label} (${id})` : id;
 }
@@ -105,6 +161,12 @@ export class Messages {
     this.sources = { codex: [], claude: [], root: "" };
     this.limit = 40;
     this.filter = "All";
+    this.agentFilter = null;
+    this.partyFilter = null;
+    this.partyOpen = false;
+    this._appMap = null;
+    this._renderMap = null;
+    this.showSources = false;
     this.mode = "Threads";
     this.openThreads = new Set();
     this.collapsedThreads = new Set();
@@ -201,7 +263,7 @@ export class Messages {
       this.markers.set(a.address, rows);
       this._markersRev = (this._markersRev ?? 0) + 1;
       this.info = rows.length + " visible Herdr markers · original times unavailable";
-      this.reading = this.showSources = false;
+      this.reading = false;
     } catch { this.info = "Terminal changed. Try reading again."; }
     cx.notify();
   }
@@ -259,7 +321,6 @@ export class Messages {
     this.files = {};
     this._filesRev = (this._filesRev ?? 0) + 1;
     this.issue = "";
-    this.showSources = false;
     this.reading = false;
     this.limit = 40;
     this.refresh(cx);
@@ -330,7 +391,157 @@ export class Messages {
     return entry;
   }
 
-  timeline() {
+  // Address → agent type, from spawn templates on records and from live terminals.
+  appByAddress(records, liveTerminals) {
+    const map = new Map();
+    // Spawn records are authoritative: the recipient of hc run carries its template;
+    // process oldest → newest so the latest spawn wins.
+    for (const r of records.filter(r => r.kind === "hc_spawn" || r.kind === "spawn_agent").sort((a, b) => (a.time || 0) - (b.time || 0))) {
+      const app = agentType(r.recipientApp) ?? recordAgent(r);
+      if (app && r.recipient && r.recipient !== "You" && r.recipient !== "journal") map.set(r.recipient, app);
+    }
+    for (const term of liveTerminals || []) {
+      const app = terminalApp(term);
+      if (app && term?.address && !map.has(term.address)) map.set(term.address, app);
+    }
+    for (const r of records) {
+      // A spawn template describes the child only. Never infer the parent from it.
+      const imported = r.source === "codex" || r.source === "claude" ? agentType(r.source) : null;
+      for (const [id, app] of [[r.sender, agentType(r.senderApp) ?? imported],
+        [r.recipient, agentType(r.recipientApp) ?? imported]]) {
+        if (app && id && id !== "You" && id !== "journal" && !map.has(id)) map.set(id, app);
+      }
+    }
+    return map;
+  }
+
+  refreshAppMap(liveTerms) {
+    const sig = liveTerms.map(term => term.address + ":" + terminalApp(term)).join("|");
+    const prev = this._appMap;
+    const refs = [this.a2a, this.a2aRev, this.journal, this._journalRev, this.files, this._filesRev,
+      this.markers, this._markersRev];
+    if (prev?.sig === sig && refs.every((value, i) => prev.refs[i] === value)) return prev.map;
+    const records = [...(this.a2a ?? []), ...(this.journal ?? []),
+      ...Object.values(this.files ?? {}).flatMap(f => [...f.items.values()]), ...[...this.markers.values()].flat()];
+    const map = this.appByAddress(records, liveTerms);
+    const parties = new Set();
+    for (const m of records) {
+      for (const id of [m.sender, m.recipient]) {
+        if (id && id !== "You" && id !== "journal") parties.add(id);
+      }
+    }
+    this._appMap = { sig, refs, map, parties: [...parties].sort() };
+    return map;
+  }
+
+  // Every agent type a record touches (sender, recipient, owner template).
+  recordApps(m, appMap) {
+    const apps = new Set();
+    const add = a => { if (a) apps.add(a); };
+    const owner = recordAgent(m);
+    for (const id of [m.sender, m.recipient]) {
+      if (id === "You" || id === "journal") { add(owner); continue; }
+      add(appMap.get(id) ?? null);
+      if (owner && id === m.recipient) add(owner);
+    }
+    if (!apps.size) add(owner);
+    return apps;
+  }
+
+  recordMatchesAgent(m, appMap, agentFilter) {
+    if (!agentFilter) return true;
+    return this.recordApps(m, appMap).has(agentFilter);
+  }
+
+  // Keep the local user distinct from the receiving agent.
+  partyApp(id, record, appMap) {
+    if (id === "You" || id === "journal") return null;
+    const mapped = appMap.get(id);
+    if (mapped) return mapped;
+    if (!record) return null;
+    if (record.recipient === id) return recordAgent(record) ?? null;
+    if (record.sender === id) return agentType(record.senderApp) ?? null;
+    return null;
+  }
+
+  // A thread's party icon: live/template map first, then the spawn that created it.
+  threadPartyApp(id, records, appMap) {
+    if (!id) return null;
+    if (appMap.has(id)) return appMap.get(id);
+    const spawn = records
+      .filter(r => (r.kind === "hc_spawn" || r.kind === "spawn_agent") && r.recipient === id)
+      .sort((a, b) => (b.time || 0) - (a.time || 0))[0];
+    return spawn ? recordAgent(spawn) : null;
+  }
+
+  partyIcon(id, record, appMap, t, size = 12) {
+    return agentIcon(this.partyApp(id, record, appMap), size, t);
+  }
+
+  // From → To line with each party's agent glyph before its ID.
+  partyLine(m, t) {
+    const map = this._renderMap ?? this.refreshAppMap(terminals());
+    const from = partyName(m.sender, m.senderLabel);
+    const to = partyName(m.recipient, m.recipientLabel);
+    const color = m.source === "diy" ? t.accent : t.muted;
+    const fromIcon = this.partyIcon(m.sender, m, map, t, 12);
+    const toIcon = this.partyIcon(m.recipient, m, map, t, 12);
+    return h_flex().flex_1().min_w(0).gap(4).items_center().tooltip(`${from} → ${to}`)
+      .child(fromIcon)
+      .child(div().min_w(0).truncate().font_medium().text_color(color).child(from))
+      .child(div().flex_none().text_size(11).text_color(t.dim).child("→"))
+      .child(toIcon)
+      .child(div().min_w(0).truncate().font_medium().text_color(color).child(to));
+  }
+
+  // Fixed common chips first, then any other known app type present in the records.
+  agentChips() {
+    const chips = [...AGENT_TYPES];
+    const known = new Set(chips.map(c => c.app));
+    const meta = agentIcons.APP_META ?? {};
+    const apps = new Set([...(this._appMap?.map?.values() ?? [])]);
+    for (const app of apps) {
+      if (!app || known.has(app)) continue;
+      const name = meta[app]?.name ?? app;
+      chips.push({ app, glyphApp: app, key: app, label: name.split(" ")[0], name });
+    }
+    return chips;
+  }
+
+  // One tap filters both messages and threads by an agent type (either direction).
+  agentFilterRow(t) {
+    const row = h_flex().id("msg-agent-row").flex_none().flex_wrap().gap(4).items_center();
+    row.child(button("agent-all", "All", cx => {
+      this.agentFilter = this.partyFilter = null; this.partyOpen = false; this.limit = 40; cx.notify();
+    }, t, !this.agentFilter && !this.partyFilter));
+    for (const a of this.agentChips()) {
+      const active = this.agentFilter === a.app;
+      const color = active ? t.accent : t.muted;
+      row.child(h_flex().id("msg-agent-" + a.app).flex_none().rounded(6).px(6).py(2).gap(3).items_center()
+        .accessibility_label(a.name).tooltip("Filter " + a.name + " (From or To)")
+        .bg(active ? t.accent + "18" : t.chrome).text_color(color)
+        .cursor_pointer().hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          this.agentFilter = active ? null : a.app;
+          this.partyFilter = null; this.partyOpen = false;
+          this.limit = 40;
+          cx.notify();
+        })
+        .child(glyph(a.glyphApp, 15, t))
+        .when(active, el => el.child(div().text_size(11).child(a.label))));
+
+    }
+    const label = this.partyFilter ? String(this.partyFilter) : "ID";
+    row.child(button("party", label.length > 15 ? label.slice(0, 12) + "…" : label + " ▾", cx => {
+      this.partyOpen = !this.partyOpen; this.partyLimit = 40; cx.notify();
+    }, t, Boolean(this.partyFilter || this.partyOpen), false,
+      this.partyFilter ? (this._renderMap.get(this.partyFilter) ?? null) : undefined)
+      .tooltip(this.partyFilter || "Filter by sender or recipient ID"));
+    return row;
+  }
+
+  timeline(liveTerms = typeof terminals === "function" ? terminals() : []) {
     const a2a = this.a2a ?? null;
     const a2aRev = this.a2aRev ?? -1;
     const journal = this.journal;
@@ -341,6 +552,10 @@ export class Messages {
     const markersRev = this._markersRev ?? 0;
     const q = this.search.value().trim().toLowerCase();
     const filter = this.filter;
+    const agentFilter = this.agentFilter ?? null;
+    const appMap = this.refreshAppMap(liveTerms);
+    const appsSig = this._appMap;
+    const partyFilter = this.partyFilter ?? null;
     const c = this._timelineCache;
     if (
       c &&
@@ -353,7 +568,9 @@ export class Messages {
       c.markers === markers &&
       c.markersRev === markersRev &&
       c.q === q &&
-      c.filter === filter
+      c.filter === filter &&
+      c.agentFilter === agentFilter &&
+      c.partyFilter === partyFilter && c.appsSig === appsSig
     ) {
       return c.items;
     }
@@ -379,12 +596,15 @@ export class Messages {
       if (filter === "Reviews" && !isRev) return false;
       const type = requests.has(m.kind) ? "Requests" : "Messages";
       if ((filter === "Requests" || filter === "Messages") && type !== filter) return false;
+      // Agent type filter matches either side of a message and its owning spawn template.
+      if (partyFilter && m.sender !== partyFilter && m.recipient !== partyFilter) return false;
+      if (!this.recordMatchesAgent(m, appMap, agentFilter)) return false;
       return !q || [m.sender, m.recipient, m.senderLabel, m.recipientLabel, m.command, m.name, m.space, m.session, m.source, m.text]
         .some(s => typeof s === "string" && s.toLowerCase().includes(q));
     }).sort((a, b) => (b.time || 0) - (a.time || 0));
     this._timelineVersion = (this._timelineVersion ?? 0) + 1;
     this._timelineCache = {
-      a2a, a2aRev, journal, journalRev, files, filesRev, markers, markersRev, q, filter,
+      a2a, a2aRev, journal, journalRev, files, filesRev, markers, markersRev, q, filter, agentFilter, partyFilter, appsSig,
       items,
       version: this._timelineVersion,
     };
@@ -428,7 +648,7 @@ export class Messages {
     const rev = this.reviewBlock(m, i, t);
     return v_flex().id("msg-row-" + i).flex_none().p(10).gap(5).rounded(8).bg(t.chrome)
       .child(h_flex().gap(6).items_center()
-        .child(div().flex_1().min_w(0).truncate().font_medium().text_color(color).tooltip(name).child(name))
+        .child(this.partyLine(m, t))
         .when(Boolean(m.command), el => el.child(badge(m.command, t.accent)))
         .when(Boolean(m.isReview), el => el.child(badge(m.verdict === "lgtm" ? "LGTM" : m.verdict === "changes" ? "CHANGES" : "REVIEW", m.verdict === "lgtm" ? t.done : t.blocked)))
         .child(div().flex_none().text_size(11).text_color(t.dim).child(clock(m.time))))
@@ -443,6 +663,7 @@ export class Messages {
   }
 
   bubble(m, thread, idx, t) {
+    const map = this._renderMap ?? this.refreshAppMap(terminals());
     const leadParty = thread.parent || thread.parties[0];
     const right = m.sender !== leadParty;
     const from = partyName(m.sender, m.senderLabel);
@@ -454,6 +675,7 @@ export class Messages {
       .bg(right ? t.accent + "14" : t.chrome)
       .border_1().border_color(m.isReview ? t.blocked + "55" : t.border)
       .child(h_flex().gap(5).items_center()
+        .child(this.partyIcon(m.sender, m, map, t, 11))
         .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(right ? t.accent : t.foreground).child(from))
         .when(Boolean(m.command), el => el.child(badge(m.command, m.kind === "hc_spawn" ? t.working : t.muted)))
         .when(Boolean(m.isReview), el => el.child(badge(m.verdict === "lgtm" ? "LGTM" : m.verdict === "changes" ? "CHANGES" : "REVIEW", m.verdict === "lgtm" ? t.done : t.blocked)))
@@ -477,6 +699,31 @@ export class Messages {
       thread.reviewCount ? `${thread.reviewCount} review` : null,
       thread.files.length ? `${thread.files.length} file${thread.files.length === 1 ? "" : "s"}` : null,
     ].filter(Boolean).join(" · ");
+    const map = this._renderMap ?? this.refreshAppMap(terminals());
+    // 左上角 ID 前加对应 agent 小图标；parent → child 或双方 ID 都带图标。
+    const titleNode = h_flex().flex_1().min_w(0).gap(4).items_center().tooltip(title);
+    const titleText = text => div().min_w(0).truncate().font_medium().text_size(12.2).text_color(t.foreground).child(text);
+    const addParty = (id, label) => {
+      const app = this.threadPartyApp(id, thread.records, map);
+      titleNode.child(glyph(app, 13, t)).child(titleText(label));
+      return titleNode;
+    };
+    if (thread.parent && thread.child) {
+      addParty(thread.parent, thread.parent)
+        .child(div().flex_none().text_size(11).text_color(t.dim).child("→"));
+      addParty(thread.child, thread.child);
+    } else {
+      const parts = String(thread.id ?? "").split(" ↔ ");
+      const ids = thread.parties ?? [];
+      if (parts.length > 1 && parts.length === ids.length) {
+        parts.forEach((part, k) => {
+          if (k) titleNode.child(div().flex_none().text_size(11).text_color(t.dim).child("↔"));
+          addParty(ids[k], part);
+        });
+      } else {
+        addParty(ids[0], title);
+      }
+    }
     const card = v_flex().id(`msg-thread-${idx}`).flex_none().rounded(8).bg(t.background).border_1().border_color(t.border).overflow_hidden()
       .child(h_flex().id(`msg-thread-head-${idx}`).px(9).py(7).gap(6).items_center().bg(t.chrome).cursor_pointer()
         .hover(s => s.bg(t.hover))
@@ -491,7 +738,7 @@ export class Messages {
           cx.notify();
         })
         .child(div().flex_none().text_size(11).text_color(t.dim).child(isOpen ? "▾" : "▸"))
-        .child(div().flex_1().min_w(0).truncate().font_medium().text_size(12.2).text_color(t.foreground).tooltip(title).child(title))
+        .child(titleNode)
         .when(thread.reviewCount > 0, el => el.child(badge("REVIEW", t.blocked)))
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(shortClock(thread.lastTime))))
       .when(!isOpen, el => el.child(div().px(9).py(4).text_size(11).text_color(t.dim).child(meta)));
@@ -529,10 +776,11 @@ export class Messages {
     const t = theme();
     const live = agents();
     const target = this.target;
-    const matches = this.timeline();
+    const liveTerms = terminals();
+    const matches = this.timeline(liveTerms);
+    this._renderMap = this._appMap?.map ?? this.refreshAppMap(terminals());
     let threads = [];
     if (this.mode === "Threads") {
-      const liveTerms = terminals();
       const termSig = liveTerms.map(lt => `${lt.address || ""}:${lt.name || ""}:${lt.parent || ""}`).join("|");
       const timelineVer = this._timelineVersion ?? 0;
       const tc = this._threadsCache;
@@ -545,17 +793,45 @@ export class Messages {
     }
     const row = () => h_flex().flex_none().gap(5).items_center();
     const box = v_flex().size_full().min_h(0).bg(t.background).text_size(13).text_color(t.foreground).p(10).gap(8);
-    box.child(row().child(div().flex_1().font_semibold().child(`Messages · ${this.mode === "Threads" ? threads.length + " threads" : matches.length}`))
+    // Top of the panel: scan controls, then the agent-type icon filter row (both directions).
+    box.child(row().child(div().flex_1().min_w(0).truncate().font_semibold()
+        .child(`Messages · ${this.mode === "Threads" ? threads.length + (threads.length === 1 ? " thread" : " threads") : matches.length}`))
       .child(button("scan", this.scanning ? "…" : "Scan", cx => this.scanNow(cx), t, false, this.scanning).tooltip("Scan live terminals for hc send/run and <hc> reports"))
-      .child(button("sources", "Sources", cx => {
+      .child(button("sources", this.showSources ? "Less" : "More", cx => {
         this.showSources = !this.showSources; this.picking = this.reading = false; cx.notify();
-      }, t, this.showSources))
+      }, t, this.showSources).tooltip("Source options and Codex thread tree"))
       .child(button("refresh", "↻", cx => { this.refresh(cx); this.syncA2A(cx); }, t, false, this.busy).tooltip("Refresh history")));
+    box.child(this.agentFilterRow(t));
+    if (this.partyOpen) {
+      const picker = v_flex().id("msg-party-list").max_h(126).overflow_y_scrollbar().gap(3);
+      for (const id of this._appMap.parties.slice(0, this.partyLimit)) {
+        picker.child(button("party-" + id, id, cx => {
+          this.partyFilter = this.partyFilter === id ? null : id;
+          this.agentFilter = null;
+          this.partyOpen = false;
+          this.limit = 40;
+          cx.notify();
+        }, t, this.partyFilter === id, false, this._renderMap.get(id) ?? null));
+      }
+      if (this._appMap.parties.length > this.partyLimit) {
+        picker.child(button("more-parties", "More IDs", cx => { this.partyLimit += 40; cx.notify(); }, t));
+      }
+      if (!this._appMap.parties.length) picker.child(line(t, "No participants yet"));
+      box.child(picker);
+    }
+    // Keep imports visible next to the matching filter icons; secondary
+    // controls stay folded so the history remains the largest part of the view.
+    box.child(row().flex_wrap().pb(6).border_b(1).border_color(t.border)
+      .child(div().text_size(11).text_color(t.muted).child("Sources"))
+      .children(["claude", "codex"].map(type =>
+        button(type, (type === "claude" ? "Claude" : "Codex") + (this.sources[type].length ? " · " + this.sources[type].length : " +"),
+          cx => this.chooseFiles(type, cx), t, this.sources[type].length > 0, false, type)
+          .tooltip("Add local " + type + " session files")))
+      .child(button("markers", "Herdr", cx => {
+        this.reading = !this.reading; this.picking = false; cx.notify();
+      }, t, this.reading)));
     if (this.showSources) {
-      box.child(line(t, "Auto-captures hc send, hc run, <hc> markers & reviews into data/diy-a2a-log.json"))
-        .child(row().children(["codex", "claude"].map(type =>
-          button(type, type + " · " + this.sources[type].length, cx => this.chooseFiles(type, cx), t)))
-          .child(button("markers", "Herdr", cx => { this.reading = !this.reading; cx.notify(); }, t, this.reading))
+      box.child(row().flex_wrap()
           .child(button("clear-a2a", "Clear A2A", cx => {
             cx.spawn(async ctx => {
               await clearA2ALog();
@@ -568,6 +844,7 @@ export class Messages {
         .child(row()
           .child(button("reset", "Clear", cx => {
             this.sources = { codex: [], claude: [], root: "" };
+            this.agentFilter = this.partyFilter = null; this.partyOpen = false;
             this.markers.clear(); this._markersRev = (this._markersRev ?? 0) + 1;
             this.info = ""; this.reading = false;
             this.thread.set_value(""); this.reload(cx);
@@ -576,12 +853,12 @@ export class Messages {
           .child(button("tree", "Load tree", cx => this.loadTree(cx), t)));
     }
     box.child(row().child(field("search", this.search, t)))
-      .child(row()
+      .child(row().flex_wrap()
         .children(["Threads", "Timeline"].map(m => button("mode-" + m, m, cx => {
           this.mode = m; cx.notify();
         }, t, m === this.mode)))
         .child(div().w(1).h(14).bg(t.border))
-        .children(["All", "Messages", "Requests", "Reviews"].map(f => button(f, f, cx => {
+        .children(["All", "Messages", "Requests", "Reviews"].map(f => button(f, f === "Messages" ? "Msgs" : f, cx => {
           this.filter = f; this.limit = 40; cx.notify();
         }, t, f === this.filter))));
     if (this.issue || this.info) box.child(line(t, this.issue || this.info));
@@ -600,16 +877,19 @@ export class Messages {
       for (const a of live) picker.child(button("to-" + a.address,
         [a.address, a.space_name, a.title || a.tab_name, a.status].filter(Boolean).join(" · "),
         cx => this.reading ? this.readTerminal(a, cx) : this.select(a, cx), t, false,
-        this.selecting || (!this.reading && a.status === "blocked")));
+        this.selecting || (!this.reading && a.status === "blocked"),
+        this._renderMap?.get(a.address) ?? terminalApp(a) ?? null));
       if (!live.length) picker.child(line(t, "No live agents"));
       box.child(picker);
     }
     if (this.note) box.child(line(t, this.note));
     const to = row().child(button("to", this.picking ? "Close" : "To ▾", cx => {
-      this.picking = !this.picking; this.reading = this.showSources = false; cx.notify();
+      this.picking = !this.picking; this.reading = false; cx.notify();
     }, t, true, this.sending));
     if (target) {
-      to.child(div().flex_1().min_w(0).truncate().child(target.live.address + " · " + target.name))
+      const targetApp = this._renderMap?.get(target.live.address) ?? terminalApp(target.live);
+      to.child(agentIcon(targetApp, 12, t))
+        .child(div().flex_1().min_w(0).truncate().child(target.live.address + " · " + target.name))
         .child(button("focus", "Pane ↗", () => {
           if (agents().some(a => a.address === target.live.address && a.pane === target.pane))
             run("pane.focus", { pane: target.pane });
@@ -617,6 +897,6 @@ export class Messages {
     } else to.child(line(t, "Choose a recipient"));
     return box.child(to).child(row().child(field("draft", this.draft, t))
       .child(button("send", "Send", cx => this.send(cx), t, true, !target || this.sending || this.picking || !this.draft.value().trim())))
-      .child(line(t, "Auto-captures A2A to data/diy-a2a-log.json · DIY sends saved separately"));
+      .child(line(t, "Local A2A history · DIY sends saved separately"));
   }
 }

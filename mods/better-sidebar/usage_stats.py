@@ -5,12 +5,14 @@ Usage:
     python -I -B -X utf8 usage_stats.py --window today|7d|14d|30d|all|custom|24h
         [--start YYYY-MM-DD|YYYY-MM-DDTHH:mm] [--end YYYY-MM-DD|YYYY-MM-DDTHH:mm|now]
         [--app <app_type>]... [--db <path>] [--fingerprint <previous>] [--recap]
+        [--hourly]
 
 ``24h`` is a rolling 24 hour window ending at the current local time. Custom
 ranges whose start or end carry a local minute (or ``--end now``) only use
 raw request logs, because daily rollups cannot be attributed to a partial day;
 such results carry ``detail_only: true``. Recap generation is opt-in and
-degraded independently from the statistics.
+degraded independently from the statistics. ``--hourly`` is opt-in and adds
+raw-log token totals per local clock hour (the newest 168 hours at most).
 
 Security posture:
 - The database is only ever opened through an SQLite ``mode=ro`` URI with a
@@ -42,6 +44,14 @@ EXPECTED_USER_VERSION = 31
 DEFAULT_DB_RELATIVE = ('.cc-switch', 'cc-switch.db')
 TOP_MODELS_LIMIT = 10
 RECENT_LOGS_LIMIT = 40
+HOURLY_LIMIT = 168
+
+# CC Switch v4.0.60 speed thresholds (usage_stats.rs / components/usage/format.ts).
+SPEED_MIN_OUTPUT_TOKENS = 100
+SPEED_MIN_GENERATION_MS = 100
+SPEED_MAX_TPS = 10000
+SPEED_ESTIMATE_MIN_OUTPUT_TOKENS = 200
+SPEED_ESTIMATE_MIN_DURATION_MS = 1000
 
 # window name -> number of calendar days including today (None means all history
 # or a window handled separately, i.e. "custom" and rolling "24h").
@@ -239,7 +249,7 @@ def _iso_or_none(value):
 
 
 def compute_fingerprint(db_path: Path, window: str, today: date, apps=None, start=None, end=None,
-                        *, detail_only=False, recap=False, now_bucket=None) -> str:
+                        *, detail_only=False, recap=False, hourly=False, now_bucket=None) -> str:
     """Fingerprint of everything that can change the collected result.
 
     ``day`` drives the local-day windows. For ``24h`` and custom ranges ending
@@ -248,7 +258,7 @@ def compute_fingerprint(db_path: Path, window: str, today: date, apps=None, star
     """
     resolved = Path(db_path)
     payload = {
-        'v': 5,
+        'v': 6,
         'path': str(resolved),
         'window': window,
         'apps': list(apps or []),
@@ -256,6 +266,7 @@ def compute_fingerprint(db_path: Path, window: str, today: date, apps=None, star
         'end': _iso_or_none(end),
         'detail_only': bool(detail_only),
         'recap': bool(recap),
+        'hourly': bool(hourly),
         'day': today.isoformat(),
         'now_bucket': now_bucket,
         'db': _file_signature(resolved),
@@ -435,14 +446,23 @@ def _load_providers(conn):
         if set(HEALTH_BASE_SELECT).issubset(health_columns):
             select = HEALTH_BASE_SELECT + (('app_type',) if 'app_type' in health_columns else ())
             for row in _select(conn, 'provider_health', select):
-                health_by_id.setdefault(row['provider_id'], row)
-                if 'app_type' in health_columns:
+                if 'app_type' not in health_columns:
+                    health_by_id.setdefault(row['provider_id'], row)
+                else:
                     health_by_key[(row['provider_id'], row['app_type'])] = row
         elif health_columns:
             warnings.append('provider_health_unavailable')
     except sqlite3.Error:
         warnings.append('provider_health_unavailable')
 
+    # Legacy schemas cannot distinguish providers with the same id across apps.
+    if health_by_id:
+        provider_rows = list(provider_rows)
+        seen = set()
+        for provider in provider_rows:
+            if provider['id'] in seen:
+                health_by_id.pop(provider['id'], None)
+            seen.add(provider['id'])
     providers = []
     for row in provider_rows:
         health = health_by_key.get((row['id'], row['app_type'])) or health_by_id.get(row['id'])
@@ -462,6 +482,40 @@ def _load_providers(conn):
     return providers, warnings
 
 
+def _output_tokens_per_second(output_tokens, latency_ms, first_token_ms, *,
+                              data_source='', success=True):
+    """Single-request output speed in tok/s, ported from CC Switch v4.0.60.
+
+    Proxy rows use ``getOutputTokensPerSecond`` (components/usage/format.ts):
+    ``output_tokens / ((latency_ms - first_token_ms) / 1000)`` for successful
+    requests with output >= 100, first_token_ms >= 0, generation window
+    >= 100 ms and speed <= 10,000 tok/s. Rows imported from session logs
+    (non-empty data_source other than ``proxy``) use the estimate instead:
+    ``output_tokens / (latency_ms / 1000)`` for successful requests with
+    output >= 200, latency >= 1000 ms and speed <= 10,000 tok/s. Missing or
+    ineligible timing yields ``None``; checks mirror the JS/SQL integer math.
+    """
+    if not success or output_tokens <= 0 or latency_ms is None:
+        return None
+    if data_source and data_source != 'proxy':
+        if output_tokens < SPEED_ESTIMATE_MIN_OUTPUT_TOKENS \
+                or latency_ms < SPEED_ESTIMATE_MIN_DURATION_MS:
+            return None
+        if output_tokens * 1000 > SPEED_MAX_TPS * latency_ms:
+            return None
+        tps = output_tokens / (latency_ms / 1000)
+        return round(tps, 6) if tps > 0 else None
+    if first_token_ms is None or first_token_ms < 0:
+        return None
+    generation = latency_ms - first_token_ms
+    if output_tokens < SPEED_MIN_OUTPUT_TOKENS or generation < SPEED_MIN_GENERATION_MS:
+        return None
+    if output_tokens * 1000 > SPEED_MAX_TPS * generation:
+        return None
+    tps = output_tokens / (generation / 1000)
+    return round(tps, 6) if tps > 0 else None
+
+
 def _load_recent_logs(conn, params, where, app_filters=None):
     """Newest raw requests for the Logs tab; rollups carry no per-request detail."""
     try:
@@ -470,7 +524,11 @@ def _load_recent_logs(conn, params, where, app_filters=None):
         return [], False
     if not set(RECENT_LOG_COLUMNS).issubset(columns):
         return [], False
-    selected = ', '.join(RECENT_LOG_COLUMNS)
+    # Rows written by CC Switch leave duration_ms NULL; it is echoed when set.
+    has_duration = 'duration_ms' in columns
+    selected_columns = RECENT_LOG_COLUMNS + (('duration_ms',) if has_duration else ())
+    _require_columns('proxy_request_logs', selected_columns)
+    selected = ', '.join(selected_columns)
     clause = list(where)
     query_params = list(params)
     if app_filters:
@@ -492,7 +550,14 @@ def _load_recent_logs(conn, params, where, app_filters=None):
         uncached, total_input = normalize_tokens(row['input_tokens'], row['cache_read_tokens'], sem)
         cache_read = max(0, _to_int(row['cache_read_tokens']))
         cache_creation = max(0, _to_int(row['cache_creation_tokens']))
+        output_tokens = max(0, _to_int(row['output_tokens']))
         cacheable = uncached + cache_creation + cache_read
+        latency_ms = _to_optional_float(row['latency_ms'])
+        first_token_ms = _to_optional_float(row['first_token_ms'])
+        duration_ms = _to_optional_float(row['duration_ms']) if has_duration else None
+        if duration_ms is not None and duration_ms < 0:
+            duration_ms = None
+        success = 200 <= _to_int(row['status_code']) < 300
         out.append({
             'created_at': _to_int(row['created_at']),
             'app_type': row['app_type'] or '',
@@ -502,19 +567,56 @@ def _load_recent_logs(conn, params, where, app_filters=None):
             'status_code': _to_int(row['status_code']),
             'uncached_input_tokens': uncached,
             'total_input_tokens': total_input,
-            'output_tokens': max(0, _to_int(row['output_tokens'])),
+            'output_tokens': output_tokens,
             'cache_read_tokens': cache_read,
             'cache_creation_tokens': cache_creation,
             'cache_hit_rate': round(cache_read / cacheable, 6) if cacheable else None,
             'cost_usd': round(_to_float(row['total_cost_usd']), 6),
-            'latency_ms': _to_optional_float(row['latency_ms']),
-            'first_token_ms': _to_optional_float(row['first_token_ms']),
+            'latency_ms': latency_ms,
+            'first_token_ms': first_token_ms,
+            'ttft_ms': first_token_ms if first_token_ms is not None and first_token_ms >= 0 else None,
+            'output_tps': _output_tokens_per_second(
+                output_tokens, latency_ms, first_token_ms,
+                data_source=row['data_source'] or '', success=success,
+            ),
+            'duration_ms': duration_ms,
         })
     return out, truncated
 
 
+def _load_hourly(conn, params, where, app_filters=None):
+    """Per local clock hour token totals from raw logs (rollups are daily only)."""
+    hour_expr = "strftime('%Y-%m-%d %H:00', created_at, 'unixepoch', 'localtime')"
+    clause = list(where)
+    query_params = list(params)
+    if app_filters:
+        placeholders = ', '.join('?' for _ in app_filters)
+        clause.append('app_type IN (' + placeholders + ')')
+        query_params.extend(app_filters)
+    # Normalize each request before combining apps. Avoid materializing every
+    # historical hour and a second strftime per request in the WHERE clause.
+    sql = (
+        'SELECT ' + hour_expr + ' AS hour, COUNT(*) AS requests, '
+        'SUM(MAX(0, input_tokens - CASE WHEN input_token_semantics = 1 '
+        'THEN cache_read_tokens ELSE 0 END)) AS uncached_input_tokens, '
+        'SUM(output_tokens) AS output_tokens, SUM(cache_read_tokens) AS cache_read_tokens, '
+        'SUM(cache_creation_tokens) AS cache_creation_tokens '
+        'FROM proxy_request_logs WHERE ' + ' AND '.join(clause) +
+        ' GROUP BY hour HAVING hour IS NOT NULL ORDER BY hour DESC LIMIT ?'
+    )
+    rows = conn.execute(sql, [*query_params, HOURLY_LIMIT + 1]).fetchall()
+    hourly = []
+    for row in reversed(rows[:HOURLY_LIMIT]):
+        bucket = dict(row)
+        bucket['total_tokens'] = sum(bucket[key] for key in (
+            'uncached_input_tokens', 'output_tokens', 'cache_read_tokens', 'cache_creation_tokens'
+        ))
+        hourly.append(bucket)
+    return hourly, len(rows) > HOURLY_LIMIT
+
+
 def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app_filters=None,
-             start_ts=None, end_ts=None, recap=False, start_at=None, end_at=None):
+             start_ts=None, end_ts=None, recap=False, hourly=False, start_at=None, end_at=None):
     """Collect statistics inside ``[start_ts, end_ts)``.
 
     ``start``/``end_date`` are calendar dates used for rollup selection and for
@@ -567,6 +669,7 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
             'missing_columns': missing_columns,
             'warnings': ['schema_changed'],
             **result_meta,
+            **({'hourly': [], 'hourly_truncated': False} if hourly else {}),
         }
 
     status = 'ok'
@@ -786,6 +889,10 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
     sources_by_app_list.sort(key=lambda item: (-item['requests'], item['app_type'], item['data_source']))
 
     recent_logs, recent_logs_truncated = _load_recent_logs(conn, params, where, app_filters)
+    hourly_rows = None
+    hourly_truncated = False
+    if hourly:
+        hourly_rows, hourly_truncated = _load_hourly(conn, params, where, app_filters)
     recap_result = None
     if recap:
         # Opt-in only: a missing or failing recap module must not affect stats.
@@ -827,6 +934,9 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
     }
     if recap:
         result['recap'] = recap_result
+    if hourly:
+        result['hourly'] = hourly_rows
+        result['hourly_truncated'] = hourly_truncated
     if reason:
         result['reason'] = reason
     return result
@@ -970,7 +1080,7 @@ def _resolve_custom_range(current_time, today, start_date, end_date):
 
 
 def collect(window, db_path=None, previous_fingerprint=None, now=None, app=None, apps=None,
-            start_date=None, end_date=None, recap=False):
+            start_date=None, end_date=None, recap=False, hourly=False):
     """Collect usage statistics and always return a JSON-serializable dict."""
     if window not in WINDOWS:
         return {'status': 'unavailable', 'reason': 'invalid_window', 'window': str(window)}
@@ -1046,7 +1156,7 @@ def collect(window, db_path=None, previous_fingerprint=None, now=None, app=None,
 
     fingerprint = compute_fingerprint(
         path, window, today, app_filters, fp_start, fp_end,
-        detail_only=detail_only, recap=bool(recap), now_bucket=now_bucket,
+        detail_only=detail_only, recap=bool(recap), hourly=bool(hourly), now_bucket=now_bucket,
     )
     if previous_fingerprint and previous_fingerprint == fingerprint:
         return {'unchanged': True, 'fingerprint': fingerprint}
@@ -1061,7 +1171,7 @@ def collect(window, db_path=None, previous_fingerprint=None, now=None, app=None,
         conn.execute('BEGIN')
         return _collect(conn, path, window, start, end_date_obj, generated_at, fingerprint,
                         filter_value, start_ts=start_ts, end_ts=end_ts, recap=bool(recap),
-                        start_at=start_at, end_at=end_at)
+                        hourly=bool(hourly), start_at=start_at, end_at=end_at)
     except sqlite3.OperationalError as exc:
         return _db_failure(base, fingerprint, exc)
     except sqlite3.DatabaseError as exc:
@@ -1091,11 +1201,13 @@ def main(argv=None):
     parser.add_argument('--db', default=None)
     parser.add_argument('--fingerprint', default=None)
     parser.add_argument('--recap', action='store_true')
+    parser.add_argument('--hourly', action='store_true')
     args = parser.parse_args(argv)
 
     try:
         result = collect(args.window, args.db, args.fingerprint, apps=args.app,
-                         start_date=args.start, end_date=args.end, recap=args.recap)
+                         start_date=args.start, end_date=args.end, recap=args.recap,
+                         hourly=args.hourly)
     except Exception as exc:  # pragma: no cover - collect already guards everything
         result = {
             'status': 'unavailable',

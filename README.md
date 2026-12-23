@@ -25,7 +25,7 @@ pwsh -NoProfile -File .\scripts\sync-herdr-019.ps1
 
 ## Usage 与开发回顾
 
-点击顶部 **Usage** 打开或收起统计面板。采集器使用 Python 以只读方式读取本机 CC Switch 数据库。
+点击顶部 **Usage** 打开或收起统计面板。选择 **Normalized tokens** 后，**Hour / Day** 切换本地小时与日统计。小时视图只含保留的请求明细，可按活跃日翻页。**Logs** 展示 TTFT、输出速度和缓存命中率，≈ 表示估算，— 表示无可用数据。采集器使用 Python 以只读方式读取本机 CC Switch 数据库。
 
 - 选择时间范围或在日历里指定起止日期。**+ Time** 可输入本地时间，**Follow now** 跟随当前时刻。近 24 小时和精确时段只统计仍保留的请求明细。
 - **All agents** 可滚动多选。点击 Cost、Requests、Normalized tokens 或 Cache hit rate 切换图表指标。Cost 按价目表估算。齿轮可调整刷新间隔、图表、配色及 Token 明细。
@@ -34,7 +34,7 @@ pwsh -NoProfile -File .\scripts\sync-herdr-019.ps1
 
 ## Agent Messages
 
-点击顶部 **Messages**，在右侧查看通信时间线。**Sources** 可选择 Codex 和 Claude Code 的 JSONL 文件、加载 Codex 子会话或读取指定 Herdr 终端里的消息标记。**To → Send** 单独选择当前 Agent。再次点击同一图标即可收起。Agents 列表不显示编号，收件人选择器保留地址以区分同名目标。
+点击顶部 **Messages**，在右侧查看通信时间线。顶部图标按 Agent 类型筛选收发双方，**ID** 按具体参与者筛选。主面板 **Sources** 可选择 Codex 和 Claude Code 的 JSONL 文件或读取 Herdr 消息标记。**More** 可加载 Codex 子会话。**To → Send** 单独选择当前 Agent。再次点击同一图标即可收起。Agents 列表不显示编号，收件人选择器保留地址以区分同名目标。
 
 需要 PATH 中可用的 Python 3，本机验证版本为 3.13。面板发出的消息和通过 DIY 入口发送的消息以明文保存在当前应用目录的 `data/diy-msg-*.json`，请勿发送密钥。历史导入不另存原始会话。[数据来源、Agent 接入与验证范围](docs/agent-messages.md)
 

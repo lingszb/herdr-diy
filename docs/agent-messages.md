@@ -5,10 +5,10 @@
 ## 使用
 
 1. 点击顶部 **Messages** 打开右侧面板，再次点击同一图标即可收起。
-2. **Sources → codex / claude** 选择本机 JSONL 文件，可多选。Codex 通常在 `~/.codex/sessions`，Claude Code 通常在 `~/.claude/projects`。只选择你希望在当前窗口显示的会话。
-3. 要连同子线程一起加载，先选择单个 Codex 文件，再次打开 Sources 点击 **Load tree**，也可直接输入根线程 UUID。读取器使用 `~/.codex/state_5.sqlite` 的父子索引，缺失索引时仍可单选会话文件。**Clear** 只移除当前视图的来源，不删除文件或 DIY 记录。
+2. 顶部 Agent 图标按类型筛选双方记录，**ID** 列表按具体参与者筛选。两种筛选都作用于 Threads 和 Timeline，点击 **All** 取消。筛选不改变 **To** 收件人。来自终端程序、派发模板和文件来源的图标表示可识别的 Agent 类型，无法确定时显示通用标记。主面板 **Sources → Codex + / Claude +** 选择本机 JSONL 文件，可多选。Codex 通常在 `~/.codex/sessions`，Claude Code 通常在 `~/.claude/projects`。只选择你希望在当前窗口显示的会话。
+3. 要连同子线程一起加载，先选择单个 Codex 文件，打开 **More** 点击 **Load tree**，也可直接输入根线程 UUID。读取器使用 `~/.codex/state_5.sqlite` 的父子索引，缺失索引时仍可单选会话文件。**More → Clear** 只移除当前视图的来源，不删除文件或 DIY 记录。
 4. **Sources → Herdr** 手动选一个已连接的终端。读取最近 1,024 行，拼接自动折行，提取整行的 hc 消息标记，不滚动终端。没有时间戳的标记在末尾显示。再次读取同一地址会替换快照。
-5. **All** 显示全部事件。**Requests** 只看分配、发送请求和追加任务，**Messages** 查看接收事件、汇报、标记及 DIY 投递记录。可搜正文、参与者、来源、会话 ID 及记录携带的空间名称。每次显示 40 条，继续点 **Show older**。
+5. **All** 显示全部事件。**Requests** 只看分配、发送请求和追加任务，**Msgs** 查看接收事件、汇报、标记及 DIY 投递记录。可搜正文、参与者、来源、会话 ID 及记录携带的空间名称。每次显示 40 条，继续点 **Show older**。
 6. **To** 单独选择活动收件人，**Pane ↗** 定位其面板。输入正文后点击 **Send**。每次提交后需重新选择目标。**Submitted** 表示 Core 接受了输入，**Unconfirmed** 需先检查目标，避免重复发送。点击历史消息不会向其发送内容。
 
 ## 让 Herdr 内的 Agent 使用 DIY 入口

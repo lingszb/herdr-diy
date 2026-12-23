@@ -1,0 +1,349 @@
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const runtime = path.join(__dirname, "../../mods/better-sidebar");
+
+// Minimal element proxy: records children, ids, click handlers and plain props.
+function element() {
+  const node = { nodes: [], handlers: {}, props: {} };
+  const proxy = new Proxy(node, {
+    get(target, key) {
+      if (key in target) return target[key];
+      if (key === "child") return (c) => { assert.ok(c != null, "null children are rejected"); target.nodes.push(c); return proxy; };
+      if (key === "children") return (c) => (target.nodes.push(...c), proxy);
+      if (key === "when") return (cond, build) => (cond && build(proxy), proxy);
+      return (...args) => {
+        if (key === "id") target.id = args[0];
+        if (key === "on_click") target.handlers.click = args[0];
+        if (key === "tooltip") target.props.tooltip = args[0];
+        else if (typeof args[0] === "string" && args[0].length <= 40) target.props[key] = args[0];
+        else if (typeof args[0] === "number" || typeof args[0] === "boolean") target.props[key] = args[0];
+        return proxy;
+      };
+    },
+  });
+  return proxy;
+}
+
+// Fake glyph returned by the stubbed ./agent-icons.js; tags the agent at construction.
+function fakeGlyph(app, size, t) {
+  const el = element().id("glyph-" + (app || "unknown"));
+  el.props.isGlyph = true;
+  el.props.glyphApp = app ?? null;
+  el.props.size = size;
+  return el;
+}
+
+const find = (node, id) => (node?.id === id ? node : node?.nodes?.map((n) => find(n, id)).find(Boolean));
+const findAll = (node, pred, out = []) => {
+  if (!node || typeof node === "string") return out;
+  if (pred(node)) out.push(node);
+  for (const n of node.nodes ?? []) findAll(n, pred, out);
+  return out;
+};
+const glyphs = (node) => findAll(node, (n) => n?.props?.isGlyph === true);
+const describe = (n) => (typeof n === "string" ? n
+  : n?.props?.isGlyph ? "glyph:" + n.props.glyphApp
+  : glyphs(n).length ? "glyph:" + glyphs(n)[0].props.glyphApp
+  : text(n));
+const text = (node) => (typeof node === "string" ? node : (node?.nodes ?? []).map(text).join(" "));
+
+// Thread grouping mirroring a2a.js buildThreads for the synthetic records used here:
+// pairs messages both ways, attaches parent/child from spawn records or live parents.
+function buildThreadsStub(records, liveTerms = []) {
+  const liveParent = new Map(liveTerms.filter((t) => t.parent).map((t) => [t.address, t.parent]));
+  const spawnParent = new Map();
+  const byPair = new Map();
+  for (const r of [...records].sort((a, b) => (a.time || 0) - (b.time || 0))) {
+    const pair = [r.sender, r.recipient].sort();
+    if (r.kind === "hc_spawn" || r.kind === "spawn_agent") spawnParent.set(r.recipient, r.sender);
+    const id = pair.join(" ↔ ");
+    let th = byPair.get(id);
+    if (!th) byPair.set(id, (th = { id, parties: pair, parent: null, child: null, records: [], files: [], reviewCount: 0, spawnCount: 0, lastTime: 0 }));
+    th.records.push(r);
+    th.lastTime = Math.max(th.lastTime, r.time || 0);
+    if (r.isReview) th.reviewCount++;
+    if (r.kind === "hc_spawn" || r.kind === "spawn_agent") th.spawnCount++;
+  }
+  const threads = [...byPair.values()];
+  for (const th of threads) {
+    const [p0, p1] = th.parties;
+    const parentOfP1 = spawnParent.get(p1) ?? liveParent.get(p1);
+    const parentOfP0 = spawnParent.get(p0) ?? liveParent.get(p0);
+    if (parentOfP1 === p0) { th.parent = p0; th.child = p1; }
+    else if (parentOfP0 === p1) { th.parent = p1; th.child = p0; }
+  }
+  threads.sort((a, b) => (b.lastTime || 0) - (a.lastTime || 0));
+  return threads.map((th) => ({ ...th, tree: null }));
+}
+
+const ctxObj = {
+  notify() {},
+  stop_propagation() {},
+  focus_handle: () => ({}),
+  timer: { every() {} },
+  spawn(fn) { return fn(ctxObj); },
+};
+
+function harness({ records = [], liveTerms = [], glyph = fakeGlyph } = {}) {
+  const state = {
+    records: [...records],
+    liveTerms: [...liveTerms],
+    liveAgents: liveTerms.map((t) => ({ address: t.address, title: t.name, tab_name: t.name, space_name: "s", status: "idle" })),
+    picked: [],
+  };
+  const context = {
+    Date, JSON, Map, Set, Math, Number, Object, Array, String, Boolean, Promise, WeakMap, Error, RegExp, console,
+    div: element, v_flex: element, h_flex: element,
+    Input: { new: () => element() },
+    InputState: {
+      new(opts) {
+        let value = "";
+        return { opts, value: () => value, set_value: (v) => { value = String(v ?? ""); }, on: () => {}, focus() {}, blur() {}, release() {} };
+      },
+    },
+    theme: () => new Proxy({}, { get: (_t, k) => String(k) }),
+    agents: () => state.liveAgents,
+    appHome: () => "/app",
+    checking: () => false,
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ files: {}, journal: [], stamp: "x", counts: {} }) }),
+    hc: null,
+    layout: () => ({ id: "root", children: [] }),
+    openOverlay() {},
+    pickFiles: async (opts) => (state.picked.push(opts), []),
+    run() {},
+    shared: () => 0,
+    spaces: () => [],
+    terminalRows: () => null,
+    terminals: () => state.liveTerms,
+    window: () => ({ active: false, platform: "windows" }),
+    writeTextFile: async () => {},
+  };
+  vm.createContext(context);
+  const runFile = (rel, exportsList) => {
+    const src = fs.readFileSync(path.join(runtime, rel), "utf8")
+      .replace(/^import\s+[\s\S]*?;\r?\n/gm, "")
+      .replaceAll("export ", "");
+    vm.runInContext(src + (exportsList ? `\nglobalThis.__x = { ${exportsList.join(", ")} };` : ""), context);
+    if (exportsList) return context.__x;
+  };
+  // Node ESM cache-busting: each harness gets its own module namespace, so keep
+  // the loader files single-parse by evaluating everything in one context.
+  runFile("views/find-node.js", ["findNode"]);
+  Object.assign(context, {
+    A2A_REV_KEY: "a2aRev",
+    watchA2A: () => {},
+    loadA2ALog: async () => state.records,
+    cachedA2ARecords: () => state.records,
+    clearA2ALog: async () => {},
+    scanAndPersistA2A: async () => ({ records: state.records }),
+    // Pure helpers the view uses directly; the real a2a.js is not re-evaluated per harness
+    // to avoid duplicate state across synthetic runs.
+    buildThreads: buildThreadsStub,
+    detectReview: () => ({ isReview: false, verdict: null, comments: [] }),
+    extractFileRefs: () => [],
+    resolveFilePath: () => null,
+  });
+  context.inspectAgent = async () => ({ app: "x", state: "idle" });
+  context.sendToAgent = async () => ({ status: "submitted" });
+  // Stub ./agent-icons.js with the same named export contract.
+  context.agentIcons = {
+    agentGlyph: glyph,
+    APP_META: {
+      claude: { name: "Claude Code" }, codex: { name: "Codex" }, agy: { name: "Antigravity" },
+      gemini: { name: "Gemini CLI" }, openclaw: { name: "OpenClaw" }, opencode: { name: "OpenCode" },
+    },
+    appName: (app) => app,
+  };
+  const api = runFile("views/messages.js", ["Messages", "AGENT_TYPES", "agentType", "glyph"]);
+  const mod = new api.Messages();
+  mod.init({}, ctxObj);
+  mod.a2a = state.records; // skip watcher load: feed synthetic records directly
+  mod.a2aRev = 0;
+  return { mod, api, state, context };
+}
+
+// Synthetic conversation set:
+// t1 (Codex lead) spawned t2 (claude-code) and t3 is an agy worker under t1.
+const liveTerms = [
+  { address: "t1", name: "lead", state: "live", argv: ["codex"], program: { key: "codex", name: "Codex" } },
+  { address: "t2", parent: "t1", name: "reviewer", state: "live", argv: ["claude", "review"], template: "claude" },
+  { address: "t3", parent: "t1", name: "antigravity", state: "live", argv: ["agy", "work"] },
+  { address: "t9", name: "mystery", state: "live", argv: ["unknown-tool"] },
+];
+const records = [
+  { source: "a2a", session: "a2a", id: "r1", kind: "hc_spawn", command: "hc run", sender: "t1", recipient: "t2", template: "claude", text: "Review the patch", time: 300 },
+  { source: "a2a", session: "a2a", id: "r2", kind: "hc_send", command: "hc send", sender: "t1", recipient: "t2", text: "Please check line 10", time: 400 },
+  { source: "a2a", session: "a2a", id: "r3", kind: "hc_marker", sender: "t2", recipient: "t1", text: "<hc from=\"t2\">LGTM</hc>", time: 500 },
+  { source: "a2a", session: "a2a", id: "r4", kind: "hc_send", command: "hc send", sender: "t1", recipient: "t3", text: "Draft the doc", time: 600 },
+  { source: "a2a", session: "a2a", id: "r5", kind: "hc_marker", sender: "t3", recipient: "t1", text: "done", time: 700 },
+  { source: "a2a", session: "a2a", id: "r6", kind: "hc_send", command: "hc send", sender: "t1", recipient: "t9", text: "hello stranger", time: 800 },
+  { source: "a2a", session: "a2a", id: "r7", kind: "hc_send", command: "hc send", sender: "t9", recipient: "t1", text: "hi", time: 900 },
+];
+
+test("agentType maps templates/programs to canonical agent types", () => {
+  const { api } = harness();
+  assert.equal(api.agentType("claude"), "claude-code");
+  assert.equal(api.agentType("claude-code"), "claude-code");
+  assert.equal(api.agentType("Claude Code"), "claude-code");
+  assert.equal(api.agentType("codex"), "codex");
+  assert.equal(api.agentType("agy"), "agy");
+  assert.equal(api.agentType("unknown-tool"), null);
+  assert.equal(api.agentType(undefined), null);
+  // Glyph falls back safely when agentGlyph returns nothing or throws.
+  const h = harness({ glyph: () => null });
+  assert.ok(h.api.glyph("codex", 12, { dim: "d", muted: "m" }));
+  const h2 = harness({ glyph: () => { throw Error("boom"); } });
+  assert.ok(h2.api.glyph("codex", 12, { dim: "d", muted: "m" }));
+});
+
+test("Sources controls sit at the top of the main panel and stay reachable", async () => {
+  const { mod } = harness({ records, liveTerms });
+  mod.expect = null;
+  const tree = mod.render();
+  const box = tree;
+  const idx = (pred) => box.nodes.findIndex(pred);
+  const headerIdx = idx((n) => (n.nodes || []).some((c) => c.id === "msg-sources"));
+  const agentRowIdx = idx((n) => n.id === "msg-agent-row");
+  assert.ok(headerIdx === 0, "header row first");
+  assert.equal(agentRowIdx, 1, "agent icon filter row is at the top, right under the header");
+  // Sources panel content is visible by default at the top (before the search field row).
+  assert.ok(find(tree, "msg-codex"), "codex file picker");
+  assert.ok(find(tree, "msg-claude"), "claude file picker");
+  assert.ok(find(tree, "msg-markers"), "Herdr markers");
+  assert.equal(find(tree, "msg-clear-a2a"), undefined);
+  find(tree, "msg-sources").handlers.click({}, ctxObj);
+  const details = mod.render();
+  assert.ok(find(details, "msg-clear-a2a"));
+  assert.ok(find(details, "msg-reset"), "Clear sources");
+  assert.ok(find(details, "msg-root"), "root thread input");
+  assert.ok(find(details, "msg-tree"), "Load tree");
+  const codexIdx = idx(n => (n.nodes || []).some(c => c.id === "msg-codex"));
+  const searchIdx = idx(n => n.nodes?.length === 1 && n.nodes[0].id === "msg-search");
+  assert.ok(codexIdx > 0 && codexIdx < searchIdx);
+  find(details, "msg-sources").handlers.click({}, ctxObj);
+  assert.ok(find(mod.render(), "msg-codex"));
+  assert.equal(find(mod.render(), "msg-tree"), undefined);
+});
+
+test("agent icon row lists each type with its glyph and filters in both directions", () => {
+  const { mod } = harness({ records, liveTerms });
+  const tree = mod.render();
+  const row = find(tree, "msg-agent-row");
+  assert.ok(row, "agent row present");
+  for (const [app, glyphApp] of [["claude-code", "claude"], ["codex", "codex"], ["agy", "agy"]]) {
+    const btn = find(tree, "msg-agent-" + app);
+    assert.ok(btn, "button for " + app);
+    const g = glyphs(btn);
+    assert.equal(g.length, 1);
+    assert.equal(g[0].props.glyphApp, glyphApp);
+  }
+  const all = () => mod.timeline();
+  // t2 is claude-code: covers t1→t2 (spawn + send) and t2→t1 (reverse marker).
+  find(tree, "msg-agent-claude-code").handlers.click({}, ctxObj);
+  assert.deepEqual([...all()].map((m) => m.id).sort(), ["r1", "r2", "r3"]);
+  // Threads mode shows only the t1↔t2 thread.
+  assert.equal(mod.mode, "Threads");
+  const th = mod.render();
+  const history = text(find(th, "msg-history"));
+  assert.match(history, /t1\s+→\s+t2/);
+  assert.doesNotMatch(history, /t1\s+→\s+t3/);
+  // Codex: t1 is the codex lead; both directions of the t1↔t3 and t1↔t9 threads match via sender.
+  mod.agentFilter = null;
+  find(mod.render(), "msg-agent-codex").handlers.click({}, ctxObj);
+  assert.deepEqual([...all()].map((m) => m.id).sort(), ["r1", "r2", "r3", "r4", "r5", "r6", "r7"]);
+  // agy: only the t1↔t3 conversation plus the spawn that owns the t3 template.
+  find(mod.render(), "msg-agent-agy").handlers.click({}, ctxObj);
+  assert.deepEqual([...all()].map((m) => m.id).sort(), ["r4", "r5"]);
+  // Clicking the active chip again clears the filter; All also clears it.
+  find(mod.render(), "msg-agent-agy").handlers.click({}, ctxObj);
+  assert.equal(mod.agentFilter, null);
+  assert.equal(all().length, records.length);
+  find(mod.render(), "msg-agent-codex").handlers.click({}, ctxObj);
+  find(mod.render(), "msg-agent-all").handlers.click({}, ctxObj);
+  assert.equal(all().length, records.length);
+});
+
+test("timeline cards put From/To glyphs before both IDs", () => {
+  const { mod } = harness({ records, liveTerms });
+  mod.mode = "Timeline";
+  mod.agentFilter = null;
+  mod.render();
+  const card = mod.card(records[1], 0, new Proxy({}, { get: (_t, k) => String(k) }));
+  const row = card.nodes[0];
+  // From party: codex (t1); arrow; To party: claude-code (t2).
+  const party = row.nodes[0];
+  const seq = party.nodes.map(describe);
+  assert.deepEqual(seq, ["glyph:codex", "t1", "→", "glyph:claude-code", "t2"]);
+});
+
+test("thread header shows a glyph before each party ID in the title", () => {
+  const { mod } = harness({ records, liveTerms });
+  mod.agentFilter = null;
+  mod.render();
+  const thread = { id: "t1 → t2", parties: ["t1", "t2"], parent: "t1", child: "t2", records: records.slice(0, 3), files: [], reviewCount: 0, spawnCount: 1, lastTime: 500, tree: null };
+  const card = mod.threadCard(thread, 0, new Proxy({}, { get: (_t, k) => String(k) }));
+  const head = card.nodes[0];
+  // head: chevron, title, clock
+  const title = head.nodes[1];
+  const seq = title.nodes.map(describe);
+  assert.deepEqual(seq, ["glyph:codex", "t1", "→", "glyph:claude-code", "t2"]);
+  // Bubble author line also carries the sender glyph.
+  const body = card.nodes[1];
+  const firstBubbleRow = body.nodes[1];
+  const firstBubbleBox = firstBubbleRow.nodes[0];
+  const author = firstBubbleBox.nodes[0];
+  assert.equal(glyphs(author)[0].props.glyphApp, "codex");
+});
+
+test("non-spawn thread title glyphs both parties and unknown agents fall back to generic", () => {
+  const { mod } = harness({ records, liveTerms, glyph: (app, size, t) => {
+    const el = fakeGlyph(app, size, t);
+    return el;
+  } });
+  mod.agentFilter = null;
+  mod.render();
+  const thread = { id: "t1 ↔ t9", parties: ["t1", "t9"], parent: null, child: null, records: [records[5], records[6]], files: [], reviewCount: 0, spawnCount: 0, lastTime: 900, tree: null };
+  const card = mod.threadCard(thread, 0, new Proxy({}, { get: (_t, k) => String(k) }));
+  const seq = card.nodes[0].nodes[1].nodes.map(describe);
+  // Without a spawn template, t9 stays unknown and gets the generic glyph (null app).
+  assert.deepEqual(seq, ["glyph:codex", "t1", "↔", "glyph:null", "t9"]);
+  // Give t9 a spawn template of its own so each side differs.
+  const withSpawn = [...records, { source: "a2a", session: "a2a", id: "r8", kind: "hc_spawn", command: "hc run", sender: "t1", recipient: "t9", template: "agy", text: "Spawned", time: 250 }];
+  const h = harness({ records: withSpawn, liveTerms });
+  h.mod.agentFilter = null;
+  h.mod.render();
+  const card2 = h.mod.threadCard(thread, 0, new Proxy({}, { get: (_t, k) => String(k) }));
+  const seq2 = card2.nodes[0].nodes[1].nodes.map(describe);
+  // Spawn-derived type wins for t9 (agy); parts come from the thread id, not the latest sender.
+  assert.deepEqual(seq2, ["glyph:codex", "t1", "↔", "glyph:agy", "t9"]);
+  // A party with no known type gets the generic (null) pass-through to agentGlyph.
+  const t3 = { id: "ghost ↔ t1", parties: ["ghost", "t1"], parent: null, child: null, records: [records[5]], files: [], reviewCount: 0, spawnCount: 0, lastTime: 900, tree: null };
+  const seq3 = h.mod.threadCard(t3, 0, new Proxy({}, { get: (_t, k) => String(k) })).nodes[0].nodes[1].nodes.map(describe);
+  assert.deepEqual(seq3, ["glyph:null", "ghost", "↔", "glyph:codex", "t1"]);
+});
+
+test("exact ID selection isolates a single agent without changing the send target", () => {
+  const { mod } = harness({ records, liveTerms });
+  const initial = mod.target;
+  find(mod.render(), "msg-party").handlers.click({}, ctxObj);
+  find(mod.render(), "msg-party-t2").handlers.click({}, ctxObj);
+  assert.deepEqual([...mod.timeline()].map(m => m.id).sort(), ["r1", "r2", "r3"]);
+  assert.equal(mod.target, initial);
+  find(mod.render(), "msg-agent-all").handlers.click({}, ctxObj);
+  assert.equal(mod.timeline().length, records.length);
+});
+test("the child template cannot identify its parent and imported histories retain their agent", () => {
+  const { mod } = harness();
+  const map = mod.appByAddress([
+    {kind:"hc_spawn", sender:"t1", recipient:"t2", template:"claude-code"},
+    {kind:"received", sender:"a", recipient:"b", source:"codex"},
+  ], []);
+  assert.equal(map.get("t1"), undefined);
+  assert.equal(map.get("t2"), "claude-code");
+  assert.equal(map.get("a"), "codex");
+  assert.equal(map.get("b"), "codex");
+});

@@ -5,8 +5,8 @@ import { readFileSync } from "node:fs";
 // Run the actual view's data layer without loading the native GPUI renderer.
 const source = readFileSync(new URL("../mods/better-sidebar/views/messages.js", import.meta.url), "utf8")
   .replace(/^import .*;\r?$/gm, "").replaceAll("export ", "");
-const { terminalMarkers, mergeHistory, Messages } = new Function(source +
-  "\nreturn { terminalMarkers, mergeHistory, Messages };")();
+const { terminalMarkers, mergeHistory, Messages } = new Function("agentIcons", source +
+  "\nreturn { terminalMarkers, mergeHistory, Messages };")({ APP_META: {} });
 
 test("history keeps requests separate and deduplicates overlapping files by event ID", () => {
   const panel = new Messages();

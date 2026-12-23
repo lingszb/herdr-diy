@@ -7,6 +7,7 @@
 import { div, svg } from "gpui-kit";
 import { Input, InputState, ScrollHandle, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, exec, layout, setShared, shared, theme, window } from "herdr";
+import { APP_META, appName, agentGlyph } from "./agent-icons.js";
 import { renderActivity } from "./usage-charts.js";
 import { findNode } from "./find-node.js";
 
@@ -49,31 +50,6 @@ const HIT_RATE_HELP = "Cache read ÷ (Fresh input + Cache write + Cache read).";
 
 const EMAIL = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+\.[A-Za-z]{2,})/g;
 
-// App types as CC Switch names them, with the icons copied from CC Switch v4.0.60
-// (src/icons/extracted). "mono" icons follow the theme's text colour.
-const AGENT_ICON = "mods/better-sidebar/icons/agents/";
-const APP_META = {
-  claude: { name: "Claude Code", icon: AGENT_ICON + "claude.svg" },
-  "claude-desktop": { name: "Claude Desktop", icon: AGENT_ICON + "claude.svg" },
-  codex: { name: "Codex", icon: AGENT_ICON + "codex.svg", mono: true },
-  gemini: { name: "Gemini CLI", icon: AGENT_ICON + "gemini.svg" },
-  grokbuild: { name: "Grok Build" },
-  opencode: { name: "OpenCode" },
-  openclaw: { name: "OpenClaw", icon: AGENT_ICON + "openclaw.svg" },
-  hermes: { name: "Hermes" },
-  pi: { name: "Pi" },
-  mcode: { name: "MiniMax Code", icon: AGENT_ICON + "mcode.svg" },
-  kimi: { name: "Kimi Code", icon: AGENT_ICON + "kimi.svg", mono: true },
-  dsh: { name: "DeepSeek Harness", icon: AGENT_ICON + "dsh.svg", mono: true },
-  qoder: { name: "Qoder CLI", icon: AGENT_ICON + "qoder.svg", mono: true },
-  agy: { name: "Antigravity", icon: AGENT_ICON + "agy.svg" },
-  omp: { name: "Oh My Pi" },
-  copilot: { name: "GitHub Copilot CLI", icon: AGENT_ICON + "copilot.svg", mono: true },
-  workbuddy: { name: "WorkBuddy" },
-  codebuddy: { name: "CodeBuddy CLI" },
-  zcode: { name: "ZCode" },
-};
-
 const UNAVAILABLE_MESSAGES = {
   missing_db: "No CC Switch database found at ~/.cc-switch/cc-switch.db.",
   db_locked: "The CC Switch database is locked or busy. Try refresh.",
@@ -89,10 +65,6 @@ const UNAVAILABLE_MESSAGES = {
 
 export function maskProviderName(name) {
   return String(name ?? "").replace(EMAIL, (_, local, domain) => (local ? local[0] : "") + "***@" + domain);
-}
-
-export function appName(app) {
-  return APP_META[app]?.name ?? (app || "Unknown");
 }
 
 // Agent dropdown candidates in a stable order: known apps in APP_META order,
@@ -314,22 +286,6 @@ function sameApps(a, b) {
   return left.length === right.length && left.every((value, i) => value === right[i]);
 }
 
-function appIcon(app, size, color) {
-  const meta = APP_META[app];
-  if (!meta?.icon) return null;
-  return svg(meta.icon).size(size).flex_none().text_color(meta.mono ? color : (meta.color || color));
-}
-
-// Icon when Herdr ships one for the app; otherwise the app's initial in a small badge.
-function appGlyph(app, size, t) {
-  const icon = appIcon(app, size, t.muted);
-  if (icon) return icon;
-  const label = appName(app);
-  return div().size(size).flex_none().flex().items_center().justify_center().rounded(4)
-    .bg(t.raised).text_size(Math.max(8, Math.round(size * 0.68))).font_semibold().text_color(t.muted)
-    .child(label.slice(0, 1).toUpperCase());
-}
-
 function button(id, label, t, fn, active = false, disabled = false) {
   const color = disabled ? t.dim : active ? t.accent : t.muted;
   return div().id(id).flex_none().rounded(6).px(7).py(4).text_size(12)
@@ -388,6 +344,8 @@ export class Usage {
     this.dateDraftEnd = InputState.new({ placeholder: "YYYY-MM-DD" });
     this.agentOpen = false;
     this.metric = "tokens";
+    this.hourly = false;
+    this.hourDay = null;
     this.tab = "logs";
     this.more = shared("better-sidebar.usage.breakdown") === true;
     this.settingsOpen = false;
@@ -455,6 +413,7 @@ export class Usage {
       if (this.dateOpen) { this.dateOpen = false; cx.notify(); }
       return true;
     }
+    this.hourDay = null;
     this.period = period;
     this.customStart = start;
     this.customEnd = end;
@@ -480,6 +439,7 @@ export class Usage {
       if (close && this.agentOpen) { this.agentOpen = false; cx.notify(); }
       return;
     }
+    this.hourDay = null;
     this.apps = next;
     if (close) this.agentOpen = false;
     this.generation++;
@@ -502,6 +462,18 @@ export class Usage {
   setMetric(metric, cx) {
     if (!METRIC_LABEL[metric]) return;
     this.metric = metric;
+    if (metric !== "tokens" && this.hourly) this.setHourly(false, cx);
+    else cx.notify();
+  }
+
+  setHourly(enabled, cx) {
+    if (enabled === this.hourly) return;
+    this.hourly = enabled;
+    this.hourDay = null;
+    this.generation++;
+    // Returning to already-loaded hourly data can reuse its fingerprint.
+    // The collector itself keys the fingerprint by the requested breakdown.
+    if (this.busy || (enabled && !Array.isArray(this.data?.hourly))) this.refresh(cx);
     cx.notify();
   }
 
@@ -516,7 +488,7 @@ export class Usage {
     if (changed) {
       this.generation++;
       this.fingerprint = null;
-      if (tab === "recap" || this.busy) this.refresh(cx);
+      if (tab === "recap" || this.busy || this.hourly) this.refresh(cx);
     }
     cx.notify();
   }
@@ -553,6 +525,7 @@ export class Usage {
     if (range) args.push("--start", range.start, "--end", range.end);
     for (const app of apps) args.push("--app", app);
     if (this.tab === "recap") args.push("--recap");
+    else if (this.hourly) args.push("--hourly");
     if (previous) args.push("--fingerprint", previous);
     cx.spawn(async (ctx) => {
       try {
@@ -843,7 +816,7 @@ export class Usage {
         this.dateOpen = false;
         cx?.notify?.();
       })
-      .children(picked.slice(0, 2).map((app) => div().flex_none().child(appGlyph(app, 14, t))))
+      .children(picked.slice(0, 2).map((app) => div().flex_none().child(agentGlyph(app, 14, t))))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.foreground).child(label))
       .child(div().text_size(10).text_color(t.muted).child(open ? "▴" : "▾"));
     return wrap.child(trigger);
@@ -868,7 +841,7 @@ export class Usage {
         .accessibility_label(appName(app))
         .on_click((_e, cx) => { cx?.stop_propagation?.(); this.toggleApp(app, cx); })
         .child(div().w(12).flex_none().text_size(11).text_color(t.accent).child(on ? "✓" : ""))
-        .child(appGlyph(app, 15, t))
+        .child(agentGlyph(app, 15, t))
         .child(div().flex_1().min_w(0).truncate().text_size(12).child(appName(app)))
         .child(div().flex_none().text_size(10).text_color(t.muted).child(app)));
     }
@@ -917,9 +890,15 @@ export class Usage {
       dash.child(this.renderRecap(data, t));
       return dash;
     }
-    dash.child(this.renderApps(data, t));
     const style = this.style === "auto" ? (data.window === "all" ? "calendar" : "bars") : this.style;
-    dash.child(renderActivity(data, this.metric, t, style, this.palette));
+    if (this.metric === "tokens") {
+      dash.child(h_flex().id("usage-granularity").flex_none().items_center().gap(4)
+        .child(div().flex_1().font_semibold().text_size(12).child("Token usage"))
+        .child(button("usage-hour", "Hour", t, cx => this.setHourly(true, cx), this.hourly))
+        .child(button("usage-day", "Day", t, cx => this.setHourly(false, cx), !this.hourly)));
+    }
+    dash.child(this.hourly ? this.renderHours(data, t) : renderActivity(data, this.metric, t, style, this.palette));
+    dash.child(this.renderApps(data, t));
     dash.child(this.renderDetails(data, t));
     const providers = this.renderProviders(data, t);
     if (providers) dash.child(providers);
@@ -987,6 +966,47 @@ export class Usage {
           (cx) => { this.toggleBreakdown(cx); })));
   }
 
+  renderHours(data, t) {
+    const rows = Array.isArray(data.hourly) ? data.hourly : [];
+    const box = v_flex().id("usage-hours").flex_none().min_w(0).p(10).gap(7)
+      .bg(t.chrome).border_1().border_color(t.border).rounded(8);
+    const note = message => div().text_size(10).text_color(t.muted).child(message);
+    if (!rows.length) return box.child(note(this.busy ? "Loading hourly usage…" :
+      "No retained request logs in this range. Daily rollups have no hour."));
+    const days = [...new Set(rows.map(r => r.hour.slice(0, 10)))].sort();
+    const day = days.includes(this.hourDay) ? this.hourDay : days[days.length - 1];
+    const index = days.indexOf(day);
+    const move = (step, cx) => { this.hourDay = days[index + step]; cx.notify(); };
+    const slots = Array(24).fill(null);
+    for (const row of rows) if (row.hour.startsWith(day)) slots[Number(row.hour.slice(11, 13))] = row;
+    const values = slots.map(r => r ? realTokens(r) : 0);
+    const max = Math.max(...values);
+    const peak = values.lastIndexOf(max);
+    const stamp = h => String(h).padStart(2, "0") + ":00";
+    const tint = this.palette === "green" ? t.ansi2 : this.palette === "amber" ? t.ansi3 : t.accent;
+    const color = tint || t.accent;
+    box.child(h_flex().items_center().gap(5)
+      .child(button("usage-prev-hour-day", "‹", t, cx => move(-1, cx), false, index === 0).tooltip("Previous active day"))
+      .child(div().flex_1().text_center().font_medium().child(day))
+      .child(button("usage-next-hour-day", "›", t, cx => move(1, cx), false, index === days.length - 1).tooltip("Next active day")));
+    box.child(h_flex().flex_wrap().gap(8).items_center()
+      .child(div().font_semibold().child(compact(values.reduce((sum, v) => sum + v, 0)) + " tok"))
+      .child(note(max ? "Peak " + stamp(peak) + " · " + compact(max) : "No tokens recorded")));
+    box.child(h_flex().w_full().flex_none().min_w(0).h(70).gap(2).items_end()
+      .children(slots.map((r, h) => {
+        const tip = stamp(h) + (r ? " · " + num(values[h]) + " tok · " + num(r.requests) + " req" +
+          "\nFresh " + num(r.uncached_input_tokens) + " · Output " + num(r.output_tokens) +
+          "\nCache read " + num(r.cache_read_tokens) + " · Write " + num(r.cache_creation_tokens) : " · No request logs");
+        return div().id("usage-hour-slot-" + h).flex_1().min_w(0).h(70).flex().flex_col().justify_end()
+          .tooltip(tip).accessibility_label(tip)
+          .child(div().w_full().rounded(2).h(Math.max(2, Math.round(values[h] * 68 / (max || 1))))
+            .bg(values[h] ? (h === peak ? color : color + "aa") : t.border));
+      })));
+    box.child(h_flex().justify_between().children(["00", "06", "12", "18", "23"].map(note)));
+    box.child(note("Local time · Retained logs only" + (data.hourly_truncated ? " · Latest 168 active hours" : "")));
+    return box;
+  }
+
   renderApps(data, t) {
     const byApp = Array.isArray(data.by_app) ? data.by_app : [];
     const filter = this.apps.length ? ` · ${this.apps.map((a) => appName(a)).join(", ")}` : "";
@@ -995,7 +1015,7 @@ export class Usage {
         const app = a.app_type || "";
         return metricRow("usage-app-row-" + (app || "unknown"), appName(app || "unknown"),
           [`${num(a.requests)} req`, `${compact(realTokens(a))} tok`, money(a.cost_usd)], t,
-          appGlyph(app, 14, t));
+          agentGlyph(app, 14, t));
       })
       : [div().text_size(11).text_color(t.muted).child("No usage in this window.")], "usage-section-apps");
   }
@@ -1063,7 +1083,7 @@ export class Usage {
         for (const session of project.sessions.slice(0, this.sessionLimit)) {
           card.child(v_flex().flex_none().gap(3).border_t(1).border_color(t.border).pt(6)
             .child(h_flex().items_center().gap(5)
-              .child(appGlyph(session.app_type, 14, t))
+              .child(agentGlyph(session.app_type, 14, t))
               .child(div().flex_1().min_w(0).truncate().tooltip(session.id).text_size(12).text_color(t.accent)
                 .child(appName(session.app_type) + " · " + session.id)))
             .child(note(stamp(session.first) + " → " + stamp(session.last)))
@@ -1121,7 +1141,7 @@ export class Usage {
       const name = maskProviderName(known?.name || r.provider_id || "Provider");
       return metricRow("usage-provider-stat-" + i, name,
         [`${num(r.requests)} req`, `${compact(realTokens(r))} tok`, money(r.cost_usd)], t,
-        app ? appGlyph(app, 14, t) : null);
+        app ? agentGlyph(app, 14, t) : null);
     }));
   }
 
@@ -1141,12 +1161,20 @@ export class Usage {
       const time = log.created_at ? new Date(numberOf(log.created_at) * 1000) : null;
       const hhmm = time ? String(time.getHours()).padStart(2, "0") + ":" + String(time.getMinutes()).padStart(2, "0") : "—";
       const ok = numberOf(log.status_code) >= 200 && numberOf(log.status_code) < 300;
+      const estimate = Boolean(log.source && log.source !== "proxy");
+      const speed = finiteOrNull(log.output_tps);
+      const ttft = finiteOrNull(log.ttft_ms ?? log.first_token_ms);
+      const hit = finiteOrNull(log.cache_hit_rate);
+      const timing = ttft === null || ttft < 0 ? "—" : (estimate ? "≈" : "") + duration(ttft);
+      const rate = speed === null ? "—" : (estimate ? "≈" : "") + speed.toFixed(1) + " tok/s";
+      const cache = hit === null ? "—" : hit >= 1 ? "100%" : (Math.floor(hit * 1000) / 10).toFixed(1) + "%";
       const detail = [
         `${appName(app)} · ${log.model || "unknown"}`,
         `${log.source || "proxy"} · status ${log.status_code ?? "?"}${ok ? "" : " (failed)"}`,
         `in ${num(log.uncached_input_tokens)} · cache write ${num(log.cache_creation_tokens)} · cache read ${num(log.cache_read_tokens)} · out ${num(log.output_tokens)}`,
-        `latency ${duration(log.latency_ms)}${log.first_token_ms !== null && log.first_token_ms !== undefined ? ` · first token ${duration(log.first_token_ms)}` : ""}` +
-          (log.cache_hit_rate !== null ? ` · hit ${hitPercent(log.cache_hit_rate)}` : ""),
+        "Latency " + duration(log.latency_ms),
+        "TTFT " + timing + " · Output " + rate + " · Cache hit " + cache,
+        estimate ? "Session timing is estimated and includes the initial wait." : "Speed excludes the wait for the first token.",
         `cost ${money(log.cost_usd, 6)}${numberOf(log.cost_usd) === 0 ? " (zero-cost)" : ""}`,
       ].join("\n");
       const day = time ? dayKey(time) : "";
@@ -1156,15 +1184,21 @@ export class Usage {
         .py(3).rounded(4).hover(el => el.bg(t.hover))
         .when(!ok, (el) => el.rounded(4).bg(t.blocked + "18"))
         .child(div().w(44).flex_none().text_color(t.muted).child(hhmm))
-        .child(div().w(18).flex_none().child(appGlyph(app, 14, t)))
+        .child(div().w(18).flex_none().child(agentGlyph(app, 14, t)))
         .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(log.model || "unknown"))
         .child(div().flex_none().w(64).text_right().text_color(t.muted).child(compact(realTokens(log))))
         .child(div().flex_none().w(64).text_right().text_color(numberOf(log.cost_usd) === 0 ? t.dim : t.foreground)
           .child(money(log.cost_usd, numberOf(log.cost_usd) < 0.01 ? 4 : 2)));
+      const block = v_flex().id("usage-request-" + i).flex_none().gap(2).pb(5).border_b(1).border_color(t.border)
+        .child(line)
+        .child(h_flex().id("usage-log-metrics-" + i).flex_wrap().gap(8).text_size(10).text_color(t.muted).tooltip(detail)
+          .child(div().child("TTFT " + timing))
+          .child(div().child("Output " + rate))
+          .child(div().child("Cache hit " + cache)));
       return dailyHeader ? [
         div().id("usage-log-date-" + day).flex_none().pt(4).pb(2).font_medium().text_size(10).text_color(t.accent).child(day),
-        line,
-      ] : [line];
+        block,
+      ] : [block];
     });
     const note = data.recent_logs_truncated
       ? `Latest ${logs.length} of ${num(data.totals?.requests)} requests (totals include all of them).` : null;
@@ -1174,12 +1208,11 @@ export class Usage {
   renderProviders(data, t) {
     const providers = Array.isArray(data.providers) ? data.providers : [];
     if (!providers.length) return null;
-    if (this.apps.length) return v_flex().id("usage-section-providers").flex_none();
     const spends = providerSpends(providers, data.by_provider);
-    const rows = providers.map((p) => {
+    const rows = providers.filter(p => !this.apps.length || this.apps.includes(p.app_type)).map((p) => {
       const id = p.app_type + ":" + p.id;
       const name = maskProviderName(p.name ?? p.id ?? "Provider");
-      const healthy = p.is_healthy === true ? "Healthy"
+      const healthy = p.is_healthy === true ? "Healthy" + (p.consecutive_failures ? " · " + num(p.consecutive_failures) + " failed" : "")
         : p.is_healthy === false
           ? "Unhealthy" + (numberOf(p.consecutive_failures) ? ` · ${num(p.consecutive_failures)} failures` : "")
           : "Health unknown";
@@ -1194,14 +1227,20 @@ export class Usage {
       return v_flex().id("usage-provider-" + id).flex_none().p(7).rounded(6).gap(3)
         .bg(t.background).border_1().border_color(t.border)
         .child(h_flex().flex_none().gap(6).items_center()
-          .when(Boolean(p.app_type), (el) => el.child(appGlyph(p.app_type, 14, t)))
+          .when(Boolean(p.app_type), (el) => el.child(agentGlyph(p.app_type, 14, t)))
           .child(div().flex_1().min_w(0).truncate().tooltip(name).font_medium().child(name))
-          .child(div().flex_none().text_size(10).text_color(healthColor).child(healthy)))
+          .child(div().flex_none().text_size(10).text_color(healthColor).tooltip([
+            "CC Switch routing health · not a live probe",
+            "Consecutive failures: " + (p.consecutive_failures ?? "—"),
+            "Last success: " + (p.last_success_at || "—"), "Last failure: " + (p.last_failure_at || "—"),
+            "Updated: " + (p.updated_at || "—"),
+          ].join("\n")).child(healthy)))
         .when(Boolean(p.app_type || p.is_current), (el) => el.child(div().text_size(10).text_color(t.muted).child(
           [p.app_type, p.is_current ? "current" : null].filter(Boolean).join(" · "))))
         .when(budgets.length > 0, (el) => el.child(v_flex().id("usage-budget-" + id).flex_none().gap(3)
           .children(budgets)));
     });
+    if (!rows.length) return null;
     return section(t, `Providers · ${PERIOD_LABEL[this.period] || this.period} window`, rows, "usage-section-providers");
   }
 }

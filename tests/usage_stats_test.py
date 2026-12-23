@@ -133,16 +133,19 @@ class UsageStatsTest(unittest.TestCase):
 
     def add_log(self, conn, when, *, app='claude', model='m1', provider='p1',
                 semantics=2, input_tokens=0, output_tokens=0, cache_read=0,
-                cache_creation=0, cost='0', status=200, latency=100):
+                cache_creation=0, cost='0', status=200, latency=100,
+                first_token_ms=None, duration_ms=None, data_source='proxy'):
         conn.execute(
             'INSERT INTO proxy_request_logs (request_id, provider_id, app_type, model, '
             'input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, '
-            'total_cost_usd, latency_ms, status_code, created_at, input_token_semantics, '
-            'error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            'total_cost_usd, latency_ms, first_token_ms, duration_ms, status_code, '
+            'created_at, input_token_semantics, data_source, error_message) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             (
                 uuid.uuid4().hex, provider, app, model, input_tokens, output_tokens,
-                cache_read, cache_creation, cost, latency, status, int(when.timestamp()),
-                semantics, 'SECRET_ERROR_MESSAGE_VALUE',
+                cache_read, cache_creation, cost, latency, first_token_ms, duration_ms,
+                status, int(when.timestamp()), semantics, data_source,
+                'SECRET_ERROR_MESSAGE_VALUE',
             ),
         )
 
@@ -589,11 +592,13 @@ class UsageStatsTest(unittest.TestCase):
         conn = self.make_db()
         self.add_provider(conn, 'same', app='claude', name='Claude Provider', is_current=1)
         self.add_provider(conn, 'same', app='codex', name='Codex Provider', is_current=0)
+        self.add_provider(conn, 'same', app='gemini', name='Gemini Provider')
         self.add_health(conn, 'same', app='claude', is_healthy=1)
         self.add_health(conn, 'same', app='codex', is_healthy=0, consecutive_failures=2)
         self.add_log(conn, NOW, app='claude', provider='same', input_tokens=10)
         conn.commit()
         providers = {(p['app_type'], p['id']): p for p in self.collect('today')['providers']}
+        self.assertIsNone(providers[('gemini', 'same')]['is_healthy'])
         self.assertTrue(providers[('claude', 'same')]['is_healthy'])
         self.assertFalse(providers[('codex', 'same')]['is_healthy'])
         self.assertEqual(providers[('codex', 'same')]['consecutive_failures'], 2)
@@ -1151,6 +1156,299 @@ class UsageStatsTest(unittest.TestCase):
             capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
         )
         self.assertEqual(json.loads(proc_bad.stdout)['reason'], 'invalid_range')
+
+    # ------------------------------------------------------------------
+    # Opt-in hourly aggregation and recent-log speed metrics
+    # ------------------------------------------------------------------
+
+    def hour_at(self, hours_ago, minute=0, second=0):
+        return NOW.replace(minute=0, second=0, microsecond=0) - timedelta(hours=hours_ago) \
+            + timedelta(minutes=minute, seconds=second)
+
+    def test_hourly_is_opt_in_and_absent_by_default(self):
+        conn = self.make_db()
+        self.add_log(conn, NOW - timedelta(minutes=30), input_tokens=10)
+        conn.commit()
+        plain = self.collect('today')
+        self.assertEqual(plain['status'], 'ok')
+        self.assertNotIn('hourly', plain)
+        self.assertNotIn('hourly_truncated', plain)
+        with_hourly = self.collect('today', hourly=True)
+        self.assertEqual(len(with_hourly['hourly']), 1)
+        self.assertFalse(with_hourly['hourly_truncated'])
+        self.assertNotEqual(plain['fingerprint'], with_hourly['fingerprint'])
+        # fingerprint flag roundtrip: hourly result is cached only with hourly=True
+        cached = self.collect('today', hourly=True, previous_fingerprint=with_hourly['fingerprint'])
+        self.assertTrue(cached.get('unchanged'))
+        refreshed = self.collect('today', previous_fingerprint=with_hourly['fingerprint'])
+        self.assertNotIn('unchanged', refreshed)
+        self.assertNotIn('hourly', refreshed)
+
+    def test_hourly_groups_local_hours_with_app_filter_and_semantics(self):
+        conn = self.make_db()
+        # Local natural hours: 11:00 today has two claude rows + one codex row.
+        self.add_log(conn, self.hour_at(1, minute=10),
+                     app='claude', input_tokens=100, output_tokens=10, cache_read=50,
+                     cache_creation=20, semantics=2)
+        self.add_log(conn, self.hour_at(1, minute=59, second=59),
+                     app='claude', input_tokens=1000, output_tokens=5, cache_read=400,
+                     cache_creation=30, semantics=1)
+        self.add_log(conn, NOW.replace(minute=0, second=0) - timedelta(hours=1),
+                     app='codex', input_tokens=7, output_tokens=3, cache_read=0,
+                     cache_creation=0, semantics=2)
+        self.add_log(conn, self.hour_at(2, minute=5), app='codex', input_tokens=1,
+                     output_tokens=1, cache_read=1, cache_creation=1, semantics=2)
+        conn.commit()
+
+        result = self.collect('today', hourly=True)
+        self.assertEqual(result['status'], 'ok')
+        hours = {item['hour']: item for item in result['hourly']}
+        labels = [item['hour'] for item in result['hourly']]
+        self.assertEqual(labels, sorted(labels))
+        hour11 = (NOW - timedelta(hours=1)).strftime('%Y-%m-%d %H:00')
+        hour10 = (NOW - timedelta(hours=2)).strftime('%Y-%m-%d %H:00')
+        self.assertEqual(labels, [hour10, hour11])
+        self.assertEqual(result['hourly'][0], {
+            'hour': hour10,
+            'requests': 1,
+            'uncached_input_tokens': 1,
+            'output_tokens': 1,
+            'cache_read_tokens': 1,
+            'cache_creation_tokens': 1,
+            'total_tokens': 4,
+        })
+        # Semantics 2: uncached = input; semantics 1: uncached = input - cache_read.
+        self.assertEqual(result['hourly'][1], {
+            'hour': hour11,
+            'requests': 3,
+            'uncached_input_tokens': 100 + 600 + 7,
+            'output_tokens': 10 + 5 + 3,
+            'cache_read_tokens': 50 + 400,
+            'cache_creation_tokens': 20 + 30,
+            'total_tokens': 707 + 18 + 450 + 50,
+        })
+        self.assertFalse(result['hourly_truncated'])
+
+        codex = self.collect('today', app='codex', hourly=True)
+        self.assertEqual([item['hour'] for item in codex['hourly']], [hour10, hour11])
+        self.assertEqual([item['requests'] for item in codex['hourly']], [1, 1])
+        self.assertEqual(codex['hourly'][1]['total_tokens'], 10)
+        multi = self.collect('today', apps=['codex', 'claude'], hourly=True)
+        self.assertEqual(multi['hourly'], result['hourly'])
+
+        # 24h skips rollups and respects exact bounds; a rollup never leaks in.
+        self.add_rollup(conn, TODAY, request_count=9, success_count=9, input_tokens=9000,
+                        output_tokens=900, cost='1')
+        conn.commit()
+        rolling = self.collect('24h', hourly=True)
+        self.assertEqual(rolling['hourly'], result['hourly'])
+        self.assertEqual(sum(item['requests'] for item in rolling['hourly']), 4)
+        empty = self.collect('today', app='agy', hourly=True)
+        self.assertEqual(empty['hourly'], [])
+        self.assertFalse(empty['hourly_truncated'])
+
+    def test_hourly_caps_at_168_most_recent_hours(self):
+        conn = self.make_db()
+        for hours_ago in range(175):
+            self.add_log(conn, NOW - timedelta(hours=hours_ago + 1), input_tokens=1)
+        conn.commit()
+        result = self.collect('all', hourly=True)
+        self.assertEqual(result['status'], 'ok')
+        self.assertTrue(result['hourly_truncated'])
+        self.assertEqual(len(result['hourly']), usage_stats.HOURLY_LIMIT)
+        self.assertEqual(usage_stats.HOURLY_LIMIT, 168)
+        newest = (NOW - timedelta(hours=1)).strftime('%Y-%m-%d %H:00')
+        oldest_kept = (NOW - timedelta(hours=168)).strftime('%Y-%m-%d %H:00')
+        self.assertEqual(result['hourly'][-1]['hour'], newest)
+        self.assertEqual(result['hourly'][0]['hour'], oldest_kept)
+        self.assertTrue(all(item['requests'] == 1 for item in result['hourly']))
+
+        week = self.collect('7d', hourly=True)
+        self.assertFalse(week['hourly_truncated'])
+        # 7 calendar days up to and including noon today: 6 full days + 12 hours.
+        self.assertEqual(len(week['hourly']), 6 * 24 + 12)
+        self.assertEqual(sum(item['requests'] for item in week['hourly']),
+                         week['totals']['requests'])
+
+    def test_hourly_queries_stay_aggregated_and_schema_change_marks_empty(self):
+        conn = self.make_db()
+        self.add_log(conn, NOW - timedelta(hours=1), input_tokens=10)
+        conn.commit()
+        statements = []
+        real_connect = sqlite3.connect
+
+        def recording_connect(*args, **kwargs):
+            wrapped = real_connect(*args, **kwargs)
+            wrapped.set_trace_callback(statements.append)
+            return wrapped
+
+        with patch.object(usage_stats.sqlite3, 'connect', side_effect=recording_connect):
+            result = self.collect('today', hourly=True)
+        self.assertEqual(result['status'], 'ok')
+        log_sql = [sql for sql in statements
+                   if 'proxy_request_logs' in sql and not sql.lstrip().upper().startswith('PRAGMA')]
+        for sql in log_sql:
+            upper = sql.upper()
+            self.assertTrue(' GROUP BY ' in upper or ' DISTINCT ' in upper or ' LIMIT ' in upper, sql)
+        self.assertFalse(any(word in ' '.join(log_sql).lower()
+                             for word in ('error_message', 'session_id', 'settings_config')))
+
+        broken = self.dir / 'broken.db'
+        bconn = self.make_db(path=broken)
+        bconn.execute('ALTER TABLE proxy_request_logs DROP COLUMN latency_ms')
+        bconn.commit()
+        degraded = usage_stats.collect('today', db_path=broken, now=NOW, hourly=True)
+        self.assertEqual(degraded['status'], 'degraded')
+        self.assertEqual(degraded['hourly'], [])
+        self.assertFalse(degraded['hourly_truncated'])
+
+    def test_recent_logs_speed_metrics_follow_cc_switch_formulas(self):
+        conn = self.make_db()
+        base = NOW - timedelta(minutes=20)
+        # Exact proxy speed: output 300, latency 3000, first token 1000 -> 150 tok/s.
+        self.add_log(conn, base, output_tokens=300, latency=3000, first_token_ms=1000,
+                     duration_ms=3200)
+        # Too few output tokens (< 100) -> no speed.
+        self.add_log(conn, base + timedelta(seconds=1), output_tokens=99, latency=3000,
+                     first_token_ms=1000)
+        # Generation window below 100 ms -> burst excluded.
+        self.add_log(conn, base + timedelta(seconds=2), output_tokens=500, latency=1050,
+                     first_token_ms=1000)
+        # Implausible speed (> 10,000 tok/s) -> excluded.
+        self.add_log(conn, base + timedelta(seconds=3), output_tokens=2000, latency=1100,
+                     first_token_ms=1000)
+        # Non-streaming / missing first token -> null speed and ttft.
+        self.add_log(conn, base + timedelta(seconds=4), output_tokens=500, latency=2000)
+        # Failed request with timing -> null ttft and speed.
+        self.add_log(conn, base + timedelta(seconds=5), output_tokens=500, latency=3000,
+                     first_token_ms=1000, status=500)
+        # Session-log import: estimated speed = output / (latency / 1000), >= 200 tokens,
+        # latency >= 1000 ms; first token is not used for the estimate.
+        self.add_log(conn, base + timedelta(seconds=6), output_tokens=400, latency=2000,
+                     first_token_ms=500, data_source='claude_session', duration_ms=2100)
+        # Session-log import below estimate thresholds -> null speed.
+        self.add_log(conn, base + timedelta(seconds=7), output_tokens=150, latency=2000,
+                     data_source='claude_session')
+        # Negative first token is invalid -> null ttft and speed.
+        self.add_log(conn, base + timedelta(seconds=8), output_tokens=300, latency=3000,
+                     first_token_ms=-1)
+        conn.commit()
+
+        result = self.collect('today')
+        logs = result['recent_logs']
+        self.assertEqual(len(logs), 9)
+        for log in logs:
+            for key in ('ttft_ms', 'output_tps', 'cache_hit_rate', 'duration_ms'):
+                self.assertIn(key, log)
+
+        def by_offset(seconds):
+            return next(log for log in logs
+                        if log['created_at'] == int((base + timedelta(seconds=seconds)).timestamp()))
+
+        exact = by_offset(0)
+        self.assertEqual(exact['ttft_ms'], 1000)
+        self.assertEqual(exact['output_tps'], 150.0)
+        self.assertEqual(exact['duration_ms'], 3200)
+        self.assertIsNone(exact['cache_hit_rate'])  # no input tokens at all
+        self.assertEqual(by_offset(1)['output_tps'], None)
+        self.assertEqual(by_offset(2)['output_tps'], None)
+        self.assertEqual(by_offset(3)['output_tps'], None)
+        no_ttft = by_offset(4)
+        self.assertIsNone(no_ttft['ttft_ms'])
+        self.assertIsNone(no_ttft['output_tps'])
+        self.assertIsNone(no_ttft['duration_ms'])
+        failed = by_offset(5)
+        self.assertEqual(failed['ttft_ms'], 1000)  # measured time remains visible even if the request fails
+        self.assertIsNone(failed['output_tps'])
+        session = by_offset(6)
+        self.assertEqual(session['ttft_ms'], 500)
+        self.assertEqual(session['output_tps'], 200.0)
+        self.assertEqual(session['duration_ms'], 2100)
+        self.assertIsNone(by_offset(7)['output_tps'])
+        negative = by_offset(8)
+        self.assertIsNone(negative['ttft_ms'])
+        self.assertIsNone(negative['output_tps'])
+
+        # Boundary: exactly 100 output tokens and 100 ms generation is eligible.
+        self.assertEqual(usage_stats._output_tokens_per_second(100, 1100, 1000), 1000.0)
+        self.assertIsNone(usage_stats._output_tokens_per_second(100, 1099, 1000))
+        # 10,000 tok/s exactly is allowed; above is not.
+        self.assertEqual(usage_stats._output_tokens_per_second(1000, 1100, 1000), 10000.0)
+        self.assertIsNone(usage_stats._output_tokens_per_second(1001, 1100, 1000))
+        # Session estimate boundaries: 200 tokens, 1000 ms latency.
+        self.assertEqual(usage_stats._output_tokens_per_second(
+            200, 1000, None, data_source='codex_session'), 200.0)
+        self.assertIsNone(usage_stats._output_tokens_per_second(
+            200, 999, None, data_source='codex_session'))
+        self.assertIsNone(usage_stats._output_tokens_per_second(
+            199, 1000, None, data_source='codex_session'))
+        # Failed or zero-output rows never get a speed, even with timing.
+        self.assertIsNone(usage_stats._output_tokens_per_second(300, 3000, 1000, success=False))
+        self.assertIsNone(usage_stats._output_tokens_per_second(0, 3000, 1000))
+        # Null data_source is treated like 'proxy' (COALESCE(data_source, 'proxy')).
+        self.assertEqual(usage_stats._output_tokens_per_second(300, 3000, 1000, data_source=''), 150.0)
+        self.assertIsNone(usage_stats._output_tokens_per_second(300, 3000, None, data_source=''))
+
+    def test_recent_logs_cache_hit_rate_and_missing_duration_column(self):
+        conn = self.make_db()
+        self.add_log(conn, NOW - timedelta(minutes=1), input_tokens=200, cache_read=600,
+                     cache_creation=200, semantics=2)
+        self.add_log(conn, NOW - timedelta(minutes=2), input_tokens=1000, cache_read=400,
+                     cache_creation=100, semantics=1)
+        conn.commit()
+        logs = self.collect('today')['recent_logs']
+        # cache hit rate = cache_read / (fresh input + cache_creation + cache_read)
+        self.assertEqual(logs[0]['cache_hit_rate'], round(600 / 1000, 6))
+        self.assertEqual(logs[1]['cache_hit_rate'], round(400 / (600 + 100 + 400), 6))
+        self.assertIsNone(logs[0]['duration_ms'])
+
+        # Older schema without duration_ms still returns recent logs with null duration.
+        old = self.dir / 'old.db'
+        oconn = self.make_db(path=old)
+        self.add_log(oconn, NOW - timedelta(minutes=1), output_tokens=300, latency=3000,
+                     first_token_ms=1000)
+        oconn.execute('ALTER TABLE proxy_request_logs DROP COLUMN duration_ms')
+        oconn.commit()
+        old_result = usage_stats.collect('today', db_path=old, now=NOW)
+        self.assertEqual(old_result['status'], 'ok')
+        self.assertEqual(len(old_result['recent_logs']), 1)
+        self.assertIsNone(old_result['recent_logs'][0]['duration_ms'])
+        self.assertEqual(old_result['recent_logs'][0]['output_tps'], 150.0)
+
+    def test_cli_hourly_flag(self):
+        conn = self.make_db()
+        self.add_log(conn, datetime.now() - timedelta(minutes=5), input_tokens=10,
+                     output_tokens=2, latency=1500, first_token_ms=500)
+        conn.commit()
+        base = [sys.executable, '-I', '-B', '-X', 'utf8', str(SCRIPT)]
+        plain = subprocess.run(base + ['--window', 'today', '--db', str(self.db)],
+                               capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir))
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        plain_data = json.loads(plain.stdout)
+        self.assertNotIn('hourly', plain_data)
+
+        proc = subprocess.run(base + ['--window', 'today', '--db', str(self.db), '--hourly'],
+                              capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data['status'], 'ok')
+        self.assertEqual(len(data['hourly']), 1)
+        self.assertEqual(data['hourly'][0]['requests'], 1)
+        self.assertFalse(data['hourly_truncated'])
+        self.assertEqual(data['hourly'][0]['total_tokens'],
+                         data['hourly'][0]['uncached_input_tokens'] + 2)
+        self.assertNotEqual(data['fingerprint'], plain_data['fingerprint'])
+        self.assertIn('output_tps', data['recent_logs'][0])
+        self.assertIn('ttft_ms', data['recent_logs'][0])
+        self.assertIn('duration_ms', data['recent_logs'][0])
+
+        cached = subprocess.run(
+            base + ['--window', 'today', '--db', str(self.db), '--hourly',
+                    '--fingerprint', data['fingerprint']],
+            capture_output=True, text=True, encoding='utf-8', cwd=str(self.dir),
+        )
+        self.assertEqual(json.loads(cached.stdout),
+                         {'unchanged': True, 'fingerprint': data['fingerprint']})
 
 
 if __name__ == '__main__':

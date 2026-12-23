@@ -111,6 +111,7 @@ $existing = @(
 )
 $helpers = @(
     'mods/better-sidebar/views/toast.js'
+    'mods/better-sidebar/views/agent-icons.js'
     'mods/better-sidebar/views/messages.js'
     'mods/better-sidebar/transport.js'
     'mods/better-sidebar/agent_history.py'
@@ -141,6 +142,14 @@ $helpers = @(
     'mods/better-sidebar/icons/agents/dsh.svg'
     'mods/better-sidebar/icons/agents/qoder.svg'
     'mods/better-sidebar/icons/agents/agy.svg'
+    'mods/better-sidebar/icons/agents/grokbuild.svg'
+    'mods/better-sidebar/icons/agents/opencode.svg'
+    'mods/better-sidebar/icons/agents/hermes.png'
+    'mods/better-sidebar/icons/agents/pi.svg'
+    'mods/better-sidebar/icons/agents/omp.svg'
+    'mods/better-sidebar/icons/agents/workbuddy.svg'
+    'mods/better-sidebar/icons/agents/codebuddy.svg'
+    'mods/better-sidebar/icons/agents/zcode.png'
     'mods/files-icons-markdown/repo-status.js'
     'mods/better-changes/repo-status.js'
 )

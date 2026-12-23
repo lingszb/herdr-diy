@@ -27,6 +27,9 @@ def measure(script, db, window, expected, *extra):
         else:
             assert result['totals']['requests'] == expected, result['totals']
             assert len(result['recent_logs']) <= 40
+            if '--hourly' in extra:
+                assert len(result['hourly']) == 100
+                assert sum(point['requests'] for point in result['hourly']) == expected
             if '--recap' in extra:
                 assert result['recap']['log_requests'] == expected
                 assert result['recap']['unmatched_requests'] == 50_000
@@ -71,5 +74,7 @@ if __name__ == '__main__':
             fp = measure(script, db, 'all', 100_000)
             measure(script, db, 'all', 100_000, '--fingerprint', fp)
 
+        hourly_fp = measure(SCRIPT, db, 'all', 100_000, '--hourly')
+        measure(SCRIPT, db, 'all', 100_000, '--hourly', '--fingerprint', hourly_fp)
         recap_fp = measure(SCRIPT, db, 'all', 100_000, '--recap')
         measure(SCRIPT, db, 'all', 100_000, '--fingerprint', recap_fp, '--recap')
