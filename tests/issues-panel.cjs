@@ -816,8 +816,8 @@ test('dispatchTargets keeps only valid addresses and tolerates empty input', () 
       { address: 't2', title: 'Claude' },
     ]),
     [
-      { address: 't1', name: 'Codex', status: 'idle', title: 'Codex', cwd: '/r' },
-      { address: 't2', name: 'Claude', status: '', title: 'Claude', cwd: '' },
+      { address: 't1', name: 'Codex', status: 'idle', title: 'Codex', cwd: '/r', app: '', spaceName: '', icon: 'codex' },
+      { address: 't2', name: 'Claude', status: '', title: 'Claude', cwd: '', app: '', spaceName: '', icon: 'claude' },
     ],
   );
 });
@@ -1049,27 +1049,43 @@ test('Issue collaboration bars render under the DOM mock and link chips select i
 
   const agentsList = [];
   const IC2 = load('issuecollab.js', 'issueDispatchBar', {
-    div: () => element, h_flex: () => element,
+    div: () => element, image: () => element, svg: () => element,
+    h_flex: () => element, v_flex: () => element, InputState: { new: () => null },
     agents: () => agentsList,
     issueRepoFromUrl, parseTaskProgress, selectIssue: () => {},
     confirmAction: () => false, refuse() {},
   });
   calls.length = 0;
+  smalls.length = 0;
   assert.notEqual(IC2.issueDispatchBar(v, d, t), null);
-  assert.equal(calls.some(([k, text]) => k === 'child' && text === 'No live agents'), true);
   assert.equal(smalls.map((s) => s.id).includes('gg-issue-dispatch-copy'), true);
+  assert.equal(smalls.find((s) => s.id === 'gg-issue-dispatch-mode-existing').label, 'Existing ▾');
+  assert.equal(smalls.find((s) => s.id === 'gg-issue-dispatch-mode-new').label, 'New agent ▾');
+  assert.equal(smalls.find((s) => s.id === 'gg-issue-dispatch-send').opts.disabled, true);
 
-  agentsList.push({ address: 't1', name: 'Codex', status: 'idle' }, { address: '', name: 'bad' });
+  agentsList.push(
+    { address: 't1', name: 'Codex', app: 'codex', status: 'idle' },
+    { address: 't2', name: 'Claude', app: 'claude-code', status: 'idle' },
+    { address: '', name: 'bad' },
+  );
+  // Clicking Existing opens the dropdown with icon rows and multi-select support.
+  smalls.find((s) => s.id === 'gg-issue-dispatch-mode-existing').fn({ notify() {} });
+  assert.equal(v.issueDispatchOpen, 'existing');
   smalls.length = 0;
   calls.length = 0;
-  assert.notEqual(IC2.issueDispatchBar(v, d, t), null);
-  assert.deepEqual(smalls.map((s) => s.id), [
-    'gg-issue-dispatch-target', 'gg-issue-dispatch-send', 'gg-issue-dispatch-copy',
-  ]);
-  assert.equal(smalls[0].label, 'Choose agent');
-  assert.equal(smalls[1].opts.disabled, true);
-  smalls[0].fn({ notify() {} });
-  assert.equal(v.issueDispatchTarget, 't1');
+  IC2.issueDispatchBar(v, d, t);
+  assert.equal(calls.some(([k, id]) => k === 'id' && id === 'gg-issue-dispatch-dropdown-existing'), true);
+  assert.equal(calls.some(([k, id]) => k === 'id' && id === 'gg-issue-dispatch-opt-t1'), true);
+  assert.equal(calls.some(([k, id]) => k === 'id' && id === 'gg-issue-dispatch-opt-t2'), true);
+
+  // Simulate multi-selecting two existing agents and one new agent.
+  v.issueDispatchTargets = ['t1', 't2'];
+  v.issueDispatchNewAgents = ['codex'];
+  smalls.length = 0;
+  IC2.issueDispatchBar(v, d, t);
+  assert.equal(smalls.find((s) => s.id === 'gg-issue-dispatch-mode-existing').label, 'Existing (2) ▾');
+  assert.equal(smalls.find((s) => s.id === 'gg-issue-dispatch-mode-new').label, 'New agent (1) ▾');
+  assert.equal(smalls.find((s) => s.id === 'gg-issue-dispatch-send').label, 'Dispatch (3)');
 
   let copied = null;
   smalls.find((s) => s.id === 'gg-issue-dispatch-copy').fn({
@@ -1079,10 +1095,133 @@ test('Issue collaboration bars render under the DOM mock and link chips select i
   assert.match(copied, /\[github\.com\/acme\/app#5\] T/);
   assert.equal(v.note.ok, true);
 
-  v.armed = 'issue-dispatch:github.com/acme/app#5:t1';
+  // Clicking New agent opens the preset dropdown.
+  smalls.find((s) => s.id === 'gg-issue-dispatch-mode-new').fn({ notify() {} });
+  assert.equal(v.issueDispatchOpen, 'new');
+  calls.length = 0;
   smalls.length = 0;
   IC2.issueDispatchBar(v, d, t);
-  assert.equal(smalls.find((s) => s.id === 'gg-issue-dispatch-send').label, 'Click again to send to t1');
+  assert.equal(calls.some(([k, id]) => k === 'id' && id === 'gg-issue-dispatch-dropdown-new'), true);
+  assert.equal(calls.some(([k, id]) => k === 'id' && id === 'gg-issue-dispatch-preset-codex'), true);
+
+  v.armed = 'issue-dispatch-batch:github.com/acme/app#5:e=t1,t2:n=codex';
+  smalls.length = 0;
+  IC2.issueDispatchBar(v, d, t);
+  assert.equal(smalls.find((s) => s.id === 'gg-issue-dispatch-send').label, 'Confirm dispatch (3)');
+});
+
+test('Multi-select dispatch resolves icons and sends to existing + new agents in one batch', async () => {
+  const { issueRepoFromUrl, parseTaskProgress } = load('issues.js', 'issueRepoFromUrl, parseTaskProgress', { ago });
+  const sends = [], runs = [], ledger = [];
+  const IC = load('issuecollab.js', 'resolveAgentIcon, dispatchTargets, dispatchBatchKey, dispatchIssueSelection', {
+    issueRepoFromUrl, parseTaskProgress,
+    confirmAction: (v, key) => {
+      if (v.armed === key) { v.armed = null; return true; }
+      v.armed = key;
+      return false;
+    },
+    refuse: (v, text) => { v.note = { ok: false, text }; },
+  });
+  assert.equal(IC.resolveAgentIcon('claude-code'), 'claude');
+  assert.equal(IC.resolveAgentIcon('Antigravity'), 'agy');
+  assert.equal(IC.resolveAgentIcon('codex.exe'), 'codex');
+  assert.equal(IC.resolveAgentIcon('unknown-shell'), null);
+  const targets = IC.dispatchTargets([
+    { address: 't1', tab_name: 'Lead', app: 'claude-code', status: 'idle' },
+    { address: 't2', title: 'codex', program: { key: 'codex' }, status: 'working' },
+  ]);
+  assert.equal(targets[0].icon, 'claude');
+  assert.equal(targets[1].icon, 'codex');
+
+  const d = { number: 12, title: 'Split work', body: 'Do A and B', url: 'https://github.com/acme/app/issues/12' };
+  let noteText = 'Handle part A and part B';
+  const v = {
+    armed: null, note: null, root: 'D:\\repo',
+    issueDispatchTargets: ['t1', 't2'],
+    issueDispatchNewAgents: ['claude'],
+    issueDispatchOpen: 'existing',
+    issueDispatchNote: { value: () => noteText, set_value: (x) => { noteText = x; } },
+  };
+  const cx = { spawn: (fn) => fn(cx), notify() {}, timer: { after() {} } };
+  const opts = {
+    send: async (to, text) => { sends.push([to, text]); return { code: 0 }; },
+    run: async (args) => { runs.push(args); return { code: 0, stdout: '{"address":"t88"}' }; },
+    append: async (_line, rec) => { ledger.push(rec); },
+  };
+  // First click arms the batch key; nothing sent yet.
+  IC.dispatchIssueSelection(v, d, cx, opts);
+  assert.equal(v.armed, IC.dispatchBatchKey(d, ['t1', 't2'], ['claude']));
+  assert.equal(sends.length, 0);
+  assert.equal(runs.length, 0);
+  // Second click dispatches to all 3 recipients.
+  IC.dispatchIssueSelection(v, d, cx, opts);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(sends.length, 2);
+  assert.equal(runs.length, 1);
+  assert.match(sends[0][1], /^Handle part A and part B\n\n---\nAttached issue:/);
+  assert.equal(ledger.length, 3);
+  assert.deepEqual(ledger.map((r) => [r.mode, r.recipient]), [
+    ['existing', 't1'], ['existing', 't2'], ['new', 't88'],
+  ]);
+  assert.deepEqual(v.issueDispatchTargets, []);
+  assert.deepEqual(v.issueDispatchNewAgents, []);
+  assert.equal(v.issueDispatchOpen, null);
+  assert.equal(noteText, '');
+  assert.match(v.note.text, /Dispatched #12 to t1, t2, claude \(t88\)/);
+});
+
+test('Dispatch supports instructions note and spawning a new agent via hc run', async () => {
+  const { issueRepoFromUrl, parseTaskProgress } = load('issues.js', 'issueRepoFromUrl, parseTaskProgress', { ago });
+  const runs = [], ledgerLines = [];
+  const IC = load('issuecollab.js', 'formatDispatchMessage, buildNewAgentArgs, dispatchIssueToNewAgent', {
+    issueRepoFromUrl, parseTaskProgress,
+    confirmAction: (v, key) => {
+      if (v.armed === key) { v.armed = null; return true; }
+      v.armed = key;
+      return false;
+    },
+    refuse: (v, text) => { v.note = { ok: false, text }; },
+  });
+  const d = {
+    number: 9, title: 'Fix sync', body: '- [x] step 1\n- [ ] step 2',
+    url: 'https://github.com/acme/app/issues/9',
+  };
+  const msg = IC.formatDispatchMessage(d, 'github.com/acme/app', 'Please investigate first.');
+  assert.match(msg, /^Please investigate first\.\n\n---\nAttached issue:\n\[github\.com\/acme\/app#9\] Fix sync/);
+  assert.match(msg, /Tasks: 1\/2 done/);
+
+  const args = IC.buildNewAgentArgs({ agent: 'claude', number: 9, cwd: 'D:\\repo', message: msg });
+  assert.deepEqual(args, ['run', '--bg', '--json', '--name', 'issue-9-claude', '--cwd', 'D:\\repo', 'claude', msg]);
+  assert.equal(IC.buildNewAgentArgs({ agent: '--bad', number: 9, message: 'x' }), null);
+
+  let noteVal = 'Please investigate first.';
+  const v = {
+    armed: null, note: null, root: 'D:\\repo',
+    issueDispatchNote: { value: () => noteVal, set_value: (x) => { noteVal = x; } },
+  };
+  const cx = { spawn: (fn) => fn(cx), notify() {}, timer: { after() {} } };
+  // Refuses invalid agent or missing repo.
+  IC.dispatchIssueToNewAgent(v, d, '--bad', cx);
+  assert.equal(v.note.ok, false);
+  // First click arms, second click spawns.
+  IC.dispatchIssueToNewAgent(v, d, 'claude', cx, {
+    run: async (a) => { runs.push(a); return { code: 0, stdout: '{"address":"t77"}' }; },
+    append: async (line, rec) => { ledgerLines.push([line, rec]); },
+  });
+  assert.equal(v.armed, 'issue-dispatch-new:github.com/acme/app#9:claude');
+  assert.equal(runs.length, 0);
+  IC.dispatchIssueToNewAgent(v, d, 'claude', cx, {
+    run: async (a) => { runs.push(a); return { code: 0, stdout: '{"address":"t77"}' }; },
+    append: async (line, rec) => { ledgerLines.push([line, rec]); },
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(runs.length, 1);
+  assert.deepEqual(runs[0].slice(0, 7), ['run', '--bg', '--json', '--name', 'issue-9-claude', '--cwd', 'D:\\repo']);
+  assert.equal(ledgerLines[0][1].mode, 'new');
+  assert.equal(ledgerLines[0][1].recipient, 't77');
+  assert.equal(ledgerLines[0][1].note, 'Please investigate first.');
+  assert.equal(noteVal, '');
+  assert.match(v.note.text, /Spawned claude \(t77\) for #9/);
 });
 
 test('Issues toolbar shows the Mine scope controls and reloads the cross-repo inbox', () => {
