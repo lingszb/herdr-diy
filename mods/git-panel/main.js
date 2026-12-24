@@ -2,6 +2,7 @@ import { View } from "gpui-kit";
 import { InputState, VirtualListScrollHandle } from "gpui-base";
 import { spaces, panes, focused, exec, watchFolder, props, checking, window } from "herdr";
 import { loadPrs, loadCurrentPr, resetPrs } from "./prs.js";
+import { initIssues, loadIssues, resetIssues } from "./issues.js";
 import { initConfig, loadConfig, resetConfig } from "./config.js";
 import { initRefs, loadRefs, resetRefs } from "./refs.js";
 import { parseStatus, parseBranchStatus, inProgress } from "./status.js";
@@ -27,7 +28,7 @@ function location() {
 // The last graph read for each folder. Module code outlives a closed overlay, so reopening the
 // mod paints the previous graph at once and refreshes it in the background.
 const CACHE = new Map();
-const TABS = ["graph", "refs", "prs", "config"];
+const TABS = ["graph", "refs", "prs", "issues", "config"];
 let LAST_TAB = "graph"; // reopening the mod returns to the tab it was closed on
 const CACHED = [
   "root",
@@ -96,6 +97,7 @@ export default class GitPanel extends View {
     // The PR chip asks GitHub only after the Pull requests tab was used in this view (see loadCurrentPr).
     this.prUsed = this.tab === "prs";
     this.prState = ["open", "merged", "closed"].includes(props()?.state) ? props().state : "open";
+    this.issueState = ["open", "closed", "all"].includes(props()?.state) ? props()?.state : "open";
     this.prLoading = false;
     // {"prChip": false} turns the current branch's PR chip off for good (a mod.open overlay cannot pass props, which is why the chip also waits for the PR tab, see prUsed).
     this.prChipOn = ![false, "false"].includes(props()?.prChip);
@@ -104,6 +106,7 @@ export default class GitPanel extends View {
     resetPrs(this);
     initConfig(this);
     initRefs(this);
+    initIssues(this);
     const raw = props()?.pr,
       want = typeof raw === "number" || (typeof raw === "string" && /^\d+$/.test(raw)) ? Number(raw) : NaN;
     this.prWant = Number.isSafeInteger(want) && want > 0 ? want : null;
@@ -222,6 +225,7 @@ export default class GitPanel extends View {
       resetPrs(this);
       resetConfig(this);
       resetRefs(this);
+      resetIssues(this);
       force = true;
     }
     if (!cwd) return;
@@ -381,6 +385,7 @@ export default class GitPanel extends View {
       loadConfig(this, cx, force || source === "watch");
     if (this.tab === "refs") loadRefs(this, cx, force);
     if (this.tab === "prs") loadPrs(this, cx, force);
+    if (this.tab === "issues") loadIssues(this, cx, force);
   }
 
   setTab(tab, cx) {
@@ -395,6 +400,7 @@ export default class GitPanel extends View {
       this.prUsed = true;
       loadPrs(this, cx);
     }
+    if (tab === "issues") loadIssues(this, cx);
     this.refresh(cx, false, "tab");
     cx.notify();
   }

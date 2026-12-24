@@ -152,6 +152,15 @@ $helpers = @(
     'mods/better-sidebar/icons/agents/zcode.png'
     'mods/files-icons-markdown/repo-status.js'
     'mods/better-changes/repo-status.js'
+    'mods/git-panel/issues.js'
+    'mods/git-panel/issuewrites.js'
+    'mods/git-panel/issuecollab.js'
+    'mods/git-panel/issue.svg'
+    'mods/git-panel/icons/agents/agy.svg'
+    'mods/git-panel/icons/agents/claude.svg'
+    'mods/git-panel/icons/agents/codex.svg'
+    'mods/git-panel/icons/agents/gemini.svg'
+    'mods/git-panel/icons/agents/openclaw.svg'
 )
 # Update only the upstream metadata fields. Keep installed settings and overlay sizes.
 $metadata = @{}
