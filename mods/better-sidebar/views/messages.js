@@ -1,5 +1,5 @@
-import { div } from "gpui-kit";
-import { h_flex, v_flex, Input, InputState } from "gpui-base";
+import { div, svg } from "gpui-kit";
+import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import { agents, appHome, checking, exec, hc, layout, openOverlay, pickFiles, run, shared, spaces, terminalRows, terminals, theme, window, writeTextFile } from "herdr";
 import { inspectAgent, sendToAgent } from "../transport.js";
 import { A2A_REV_KEY, buildThreads, cachedA2ARecords, clearA2ALog, detectReview, extractFileRefs, loadA2ALog, resolveFilePath, scanAndPersistA2A, watchA2A } from "./a2a.js";
@@ -140,6 +140,50 @@ function agentIcon(app, size, t) {
   return el ? div().flex_none().items_center().justify_center().child(el) : null;
 }
 
+// Human-readable agent name for target labels; never falls back to a long terminal title.
+export function agentDisplayName(a, appHint = null) {
+  const key = agentType(appHint) ?? terminalApp(a) ?? agentType(a?.app);
+  if (key && typeof agentIcons.appName === "function") {
+    const label = agentIcons.appName(key === "claude-code" ? "claude" : key);
+    if (label && label !== "Unknown") return label;
+  }
+  const meta = AGENT_TYPES.find((x) => x.app === key || x.key === key);
+  if (meta) return meta.name;
+  return a?.program?.name || a?.app || "Agent";
+}
+
+// Short working directory name (basename of cwd, falling back to space_name).
+export function formatTargetCwd(cwd, spaceName) {
+  const raw = typeof cwd === "string" && cwd.trim() ? cwd.trim() : "";
+  if (raw) {
+    const parts = raw.replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean);
+    if (parts.length) return parts[parts.length - 1];
+  }
+  return typeof spaceName === "string" ? spaceName.trim() : "";
+}
+
+// Compact To-target label: <agent name> · <id> · <cwd> · <status>.
+export function formatTargetLabel(a, appHint = null, liveTerms = []) {
+  if (!a) return "";
+  const term = Array.isArray(liveTerms) ? liveTerms.find((x) => x?.address === a.address) : null;
+  const cwd = formatTargetCwd(a.cwd || term?.cwd, a.space_name);
+  const name = agentDisplayName(a, appHint);
+  const status = typeof a.status === "string" ? a.status : a.status?.state || "";
+  return [name, a.address, cwd, status].filter(Boolean).join(" · ");
+}
+
+// Draft textarea keyboard shortcut rule: Enter sends, Shift+Enter inserts a newline.
+export function draftKeyAction(e) {
+  const chord = String(e?.keystroke ?? e?.key ?? "").toLowerCase();
+  const key = String(e?.key ?? "").toLowerCase();
+  const isEnter = chord === "enter" || chord === "return" || key === "enter" || key === "return";
+  if (!isEnter) return "ignore";
+  const m = e?.modifiers ?? {};
+  if (m.shift || chord.startsWith("shift-")) return "newline";
+  if (m.control || m.alt || m.platform || /^(ctrl|alt|cmd)-/.test(chord)) return "ignore";
+  return "send";
+}
+
 function partyName(id, label) {
   return label && label !== id ? `${label} (${id})` : id;
 }
@@ -173,7 +217,9 @@ export class Messages {
     this.generation = 0;
     this.search = InputState.new({ placeholder: "Search text, agent, file or command" });
     this.thread = InputState.new({ placeholder: "Codex root thread ID" });
-    this.draft = InputState.new({ placeholder: "Message" });
+    this.draft = TextareaState.new({ placeholder: "Message (Enter send · Shift+Enter newline)", rows: 1 });
+    this.draft.set_auto_grow?.(1, 6);
+    this.draft.set_soft_wrap?.(true);
     this.search.on("change", (_e, cx) => { this.limit = 40; cx.notify(); });
     this.draft.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
@@ -337,7 +383,21 @@ export class Messages {
         const live = await inspectAgent(hc, a.address);
         if (a.app && live.app !== a.app) throw Error("Agent changed");
         if (!["working", "idle"].includes(live.state)) throw Error("Not accepting messages");
-        this.target = { live, name: a.title || a.tab_name || live.app, pane: a.pane, space: a.space_name };
+        const resolvedApp = this._renderMap?.get(a.address) ?? terminalApp(a) ?? agentType(live.app);
+        const liveTerms = typeof terminals === "function" ? terminals() : [];
+        const term = liveTerms.find(x => x?.address === a.address);
+        const cwd = formatTargetCwd(a.cwd || term?.cwd, a.space_name);
+        const name = agentDisplayName({ ...a, app: a.app || live.app }, resolvedApp);
+        this.target = {
+          live,
+          app: resolvedApp,
+          name,
+          cwd,
+          status: live.state,
+          label: [name, live.address, cwd, live.state].filter(Boolean).join(" · "),
+          pane: a.pane,
+          space: a.space_name,
+        };
         this.picking = false;
       } catch { this.note = "Recipient unavailable. Pick a live agent."; }
       finally { this.selecting = false; ctx.notify(); }
@@ -345,9 +405,10 @@ export class Messages {
     cx.notify();
   }
 
-  send(cx) {
+  send(cx, opts = {}) {
     const target = this.target;
-    const text = this.draft.value();
+    const raw = this.draft.value();
+    const text = opts.stripTrailingNewline ? raw.replace(/\r?\n$/, "") : raw;
     if (!target || this.sending || !text.trim()) return;
     if (text.length > 8000) { this.note = "Maximum 8,000 characters."; cx.notify(); return; }
     this.sending = true;
@@ -359,7 +420,7 @@ export class Messages {
         const m = { time, id, source: "diy", session: "journal", sender: "You", recipient: target.live.address,
           space: target.space, name: target.name, text, kind: result.status };
         this.note = result.status === "submitted" ? "Submitted to Core · read status unknown" : "Unconfirmed · check pane before retrying";
-        if (this.draft.value() === text && result.status === "submitted") this.draft.set_value("");
+        if (result.status === "submitted" && (this.draft.value() === raw || this.draft.value() === text)) this.draft.set_value("");
         this.target = null;
         try {
           await writeTextFile(appHome() + "/data/diy-msg-" + id + ".json", JSON.stringify(m), null);
@@ -475,6 +536,10 @@ export class Messages {
   }
 
   partyIcon(id, record, appMap, t, size = 12) {
+    if (id === "You") {
+      return div().flex_none().items_center().justify_center()
+        .child(svg("mods/better-sidebar/icons/user.svg").size(size).flex_none().text_color(t.accent ?? t.foreground));
+    }
     return agentIcon(this.partyApp(id, record, appMap), size, t);
   }
 
@@ -871,32 +936,70 @@ export class Messages {
       if (matches.length > this.limit) list.child(button("older", "Show older", cx => { this.limit += 40; cx.notify(); }, t));
     }
     box.child(list);
-    if (this.picking || this.reading) {
-      if (this.reading) box.child(line(t, "Read markers from one attached view · last 1,024 rows"));
-      const picker = v_flex().id("msg-agents").max_h(160).overflow_y_scrollbar().gap(4);
-      for (const a of live) picker.child(button("to-" + a.address,
-        [a.address, a.space_name, a.title || a.tab_name, a.status].filter(Boolean).join(" · "),
-        cx => this.reading ? this.readTerminal(a, cx) : this.select(a, cx), t, false,
-        this.selecting || (!this.reading && a.status === "blocked"),
-        this._renderMap?.get(a.address) ?? terminalApp(a) ?? null));
-      if (!live.length) picker.child(line(t, "No live agents"));
-      box.child(picker);
-    }
     if (this.note) box.child(line(t, this.note));
-    const to = row().child(button("to", this.picking ? "Close" : "To ▾", cx => {
+    const to = row().child(button("to", this.picking ? "To ▴" : "To ▾", cx => {
       this.picking = !this.picking; this.reading = false; cx.notify();
     }, t, true, this.sending));
     if (target) {
-      const targetApp = this._renderMap?.get(target.live.address) ?? terminalApp(target.live);
+      const targetApp = target.app ?? this._renderMap?.get(target.live.address) ?? terminalApp(target.live);
+      const liveTarget = live.find(a => a.address === target.live.address);
+      const label = liveTarget
+        ? formatTargetLabel(liveTarget, targetApp, liveTerms)
+        : (target.label || [target.name, target.live.address, target.cwd, target.status].filter(Boolean).join(" · "));
       to.child(agentIcon(targetApp, 12, t))
-        .child(div().flex_1().min_w(0).truncate().child(target.live.address + " · " + target.name))
+        .child(div().flex_1().min_w(0).truncate().child(label))
         .child(button("focus", "Pane ↗", () => {
           if (agents().some(a => a.address === target.live.address && a.pane === target.pane))
             run("pane.focus", { pane: target.pane });
         }, t));
     } else to.child(line(t, "Choose a recipient"));
-    return box.child(to).child(row().child(field("draft", this.draft, t))
+    let picker = null;
+    if (this.picking || this.reading) {
+      picker = v_flex().id("msg-agents").w_full().max_h(168).overflow_y_scrollbar().p(4).gap(2)
+        .rounded(6).border_1().border_color(t.border).bg(t.chrome ?? t.background);
+      if (this.reading) picker.child(div().px(6).py(3).child(line(t, "Read markers from one attached view · last 1,024 rows")));
+      for (const a of live) {
+        const aApp = this._renderMap?.get(a.address) ?? terminalApp(a) ?? null;
+        const selected = !this.reading && target?.live?.address === a.address;
+        const disabled = this.selecting || (!this.reading && a.status === "blocked");
+        const name = agentDisplayName(a, aApp);
+        const term = liveTerms.find(x => x?.address === a.address);
+        const cwd = formatTargetCwd(a.cwd || term?.cwd, a.space_name);
+        const status = typeof a.status === "string" ? a.status : a.status?.state || "";
+        const meta = [a.address, cwd, status].filter(Boolean).join(" · ");
+        picker.child(h_flex().id("msg-to-" + a.address).w_full().px(7).py(5).gap(6).items_center().rounded(5)
+          .bg(selected ? (t.accent + "18") : "transparent")
+          .text_size(11.5).text_color(disabled ? t.dim : selected ? t.accent : t.foreground)
+          .when(!disabled, el => el.cursor_pointer().hover(s => s.bg(t.hover))
+            .on_click((_e, cx) => { cx.stop_propagation(); this.reading ? this.readTerminal(a, cx) : this.select(a, cx); }))
+          .child(agentIcon(aApp, 13, t))
+          .child(div().flex_none().font_medium().child(name))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child("· " + meta))
+          .when(selected, el => el.child(div().flex_none().text_size(11).text_color(t.accent).child("✓"))));
+      }
+      if (!live.length) picker.child(div().px(6).py(4).child(line(t, "No live agents")));
+    }
+    const draftBox = div()
+      .id("msg-draft-box")
+      .flex_1()
+      .min_w(0)
+      .rounded(6)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.background)
+      .px(8)
+      .py(5)
+      .on_key_down((e, cx) => {
+        if (draftKeyAction(e) !== "send") return;
+        cx?.stop_propagation?.();
+        this.send(cx, { stripTrailingNewline: true });
+      })
+      .child(Textarea.new(this.draft).id("msg-draft").w_full().min_h(20).text_size(12).text_color(t.foreground));
+    box.child(to);
+    if (picker) box.child(picker);
+    return box.child(h_flex().flex_none().gap(6).items_end()
+      .child(draftBox)
       .child(button("send", "Send", cx => this.send(cx), t, true, !target || this.sending || this.picking || !this.draft.value().trim())))
-      .child(line(t, "Local A2A history · DIY sends saved separately"));
+      .child(line(t, "Enter send · Shift+Enter newline · Local A2A history"));
   }
 }

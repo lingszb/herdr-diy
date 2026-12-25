@@ -18,6 +18,7 @@ function element() {
       return (...args) => {
         if (key === "id") target.id = args[0];
         if (key === "on_click") target.handlers.click = args[0];
+        if (key === "on_key_down") target.handlers.keyDown = args[0];
         if (key === "tooltip") target.props.tooltip = args[0];
         else if (typeof args[0] === "string" && args[0].length <= 40) target.props[key] = args[0];
         else if (typeof args[0] === "number" || typeof args[0] === "boolean") target.props[key] = args[0];
@@ -97,12 +98,27 @@ function harness({ records = [], liveTerms = [], glyph = fakeGlyph } = {}) {
   };
   const context = {
     Date, JSON, Map, Set, Math, Number, Object, Array, String, Boolean, Promise, WeakMap, Error, RegExp, console,
-    div: element, v_flex: element, h_flex: element,
+    div: element, svg: (p) => { const e = element(); e.props.svg = p; return e; }, v_flex: element, h_flex: element,
     Input: { new: () => element() },
     InputState: {
       new(opts) {
         let value = "";
         return { opts, value: () => value, set_value: (v) => { value = String(v ?? ""); }, on: () => {}, focus() {}, blur() {}, release() {} };
+      },
+    },
+    Textarea: { new: () => element() },
+    TextareaState: {
+      new(opts) {
+        let value = "";
+        const st = {
+          opts, autoGrow: null, softWrap: null,
+          value: () => value,
+          set_value: (v) => { value = String(v ?? ""); },
+          set_auto_grow: (min, max) => { st.autoGrow = [min, max]; },
+          set_soft_wrap: (wrap) => { st.softWrap = wrap; },
+          on: () => {}, focus() {}, blur() {}, release() {},
+        };
+        return st;
       },
     },
     theme: () => new Proxy({}, { get: (_t, k) => String(k) }),
@@ -156,9 +172,12 @@ function harness({ records = [], liveTerms = [], glyph = fakeGlyph } = {}) {
       claude: { name: "Claude Code" }, codex: { name: "Codex" }, agy: { name: "Antigravity" },
       gemini: { name: "Gemini CLI" }, openclaw: { name: "OpenClaw" }, opencode: { name: "OpenCode" },
     },
-    appName: (app) => app,
+    appName: (app) => ({
+      claude: "Claude Code", codex: "Codex", agy: "Antigravity",
+      gemini: "Gemini CLI", openclaw: "OpenClaw", opencode: "OpenCode",
+    })[app] ?? "Unknown",
   };
-  const api = runFile("views/messages.js", ["Messages", "AGENT_TYPES", "agentType", "glyph"]);
+  const api = runFile("views/messages.js", ["Messages", "AGENT_TYPES", "agentType", "glyph", "agentDisplayName", "formatTargetCwd", "formatTargetLabel", "draftKeyAction"]);
   const mod = new api.Messages();
   mod.init({}, ctxObj);
   mod.a2a = state.records; // skip watcher load: feed synthetic records directly
@@ -346,4 +365,82 @@ test("the child template cannot identify its parent and imported histories retai
   assert.equal(map.get("t2"), "claude-code");
   assert.equal(map.get("a"), "codex");
   assert.equal(map.get("b"), "codex");
+});
+
+test("draft composer uses auto-grow soft-wrap TextareaState with Enter send and Shift+Enter newline", async () => {
+  const { mod, api, context } = harness();
+  assert.equal(mod.draft.opts.rows, 1);
+  assert.deepEqual(mod.draft.autoGrow, [1, 6]);
+  assert.equal(mod.draft.softWrap, true);
+
+  assert.equal(api.draftKeyAction({ key: "enter", keystroke: "enter", modifiers: {} }), "send");
+  assert.equal(api.draftKeyAction({ key: "enter", keystroke: "shift-enter", modifiers: { shift: true } }), "newline");
+  assert.equal(api.draftKeyAction({ key: "enter", keystroke: "ctrl-enter", modifiers: { control: true } }), "ignore");
+  assert.equal(api.draftKeyAction({ key: "a", keystroke: "a", modifiers: {} }), "ignore");
+
+  const sent = [];
+  context.sendToAgent = async (_hc, live, text) => { sent.push([live.address, text]); return { status: "submitted" }; };
+  mod.target = { live: { address: "t9", app: "agy", state: "idle" }, app: "agy", name: "Antigravity", cwd: "herdr diy", status: "idle", pane: "p1", space: "herdr diy" };
+  mod.draft.set_value("line 1\nline 2\n");
+  const tree = mod.render();
+  const box = find(tree, "msg-draft-box");
+  assert.ok(box && typeof box.handlers.keyDown === "function");
+
+  // Shift+Enter does NOT send.
+  box.handlers.keyDown({ key: "enter", keystroke: "shift-enter", modifiers: { shift: true } }, ctxObj);
+  assert.equal(sent.length, 0);
+
+  // Plain Enter sends and strips the stray trailing newline.
+  box.handlers.keyDown({ key: "enter", keystroke: "enter", modifiers: {} }, ctxObj);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(sent, [["t9", "line 1\nline 2"]]);
+  assert.equal(mod.draft.value(), "");
+});
+
+test("To targets sync agy name and format strictly as agent · id · cwd · status", () => {
+  const { mod, api, state } = harness({
+    liveTerms: [{ address: "t9v", cwd: "D:\\code\\herdr diy", status: { app: "antigravity" } }],
+  });
+  state.liveAgents = [
+    {
+      address: "t9v",
+      app: "antigravity",
+      program: { key: "agy", name: "Antigravity" },
+      title: "Very long polluted terminal title that should never be shown in To picker",
+      tab_name: "Very long tab title",
+      space_name: "herdr diy",
+      status: "working",
+      pane: "p9",
+    },
+    {
+      address: "t9c",
+      app: "codex",
+      cwd: "D:\\code\\other-repo\\",
+      title: "阅读记录并审查工作树 | herdr diy",
+      space_name: "workspace",
+      status: "idle",
+      pane: "p1",
+    },
+  ];
+  assert.equal(api.formatTargetCwd("D:\\code\\herdr diy\\", "fallback"), "herdr diy");
+  assert.equal(api.formatTargetCwd("", "my-space"), "my-space");
+  assert.equal(api.formatTargetLabel(state.liveAgents[0], "agy", state.liveTerms), "Antigravity · t9v · herdr diy · working");
+  assert.equal(api.formatTargetLabel(state.liveAgents[1], "codex", state.liveTerms), "Codex · t9c · other-repo · idle");
+
+  mod.picking = true;
+  const tree = mod.render();
+  const agyBtn = find(tree, "msg-to-t9v");
+  assert.ok(agyBtn);
+  assert.equal(text(agyBtn).trim(), "Antigravity · t9v · herdr diy · working");
+});
+
+test("messages sent by You render the user.svg avatar instead of a generic dot", () => {
+  const records = [
+    { source: "diy", session: "journal", id: "m-you", kind: "submitted", sender: "You", recipient: "t9c", time: 1000, text: "hello" },
+  ];
+  const { mod } = harness({ records, liveTerms: [{ address: "t9c", status: { app: "codex" } }] });
+  const icon = mod.partyIcon("You", records[0], new Map(), { accent: "#fff", foreground: "#eee" }, 12);
+  const rendered = findAll(icon, (n) => n?.props?.svg === "mods/better-sidebar/icons/user.svg");
+  assert.equal(rendered.length, 1);
+  assert.equal(text(icon).includes("•"), false);
 });
