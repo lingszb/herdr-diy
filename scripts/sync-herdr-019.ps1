@@ -131,6 +131,7 @@ $helpers = @(
     'mods/better-sidebar/icons/arrow-down-a-z.svg'
     'mods/better-sidebar/icons/grip-vertical.svg'
     'mods/better-sidebar/icons/messages.svg'
+    'mods/better-sidebar/icons/user.svg'
     'mods/better-sidebar/icons/usage.svg'
     'mods/better-sidebar/icons/agents/claude.svg'
     'mods/better-sidebar/icons/agents/codex.svg'
