@@ -126,7 +126,7 @@ function readTerminalLinesWithMeta(address, readRows, maxRows = 1024, knownTotal
 
 const ADDR_RE = /^(?:[^/\s"]+\/)?t[a-z0-9]+$/;
 const MARKER_OPEN_RE = /^(?:[>❯›]\s*)?<hc from="((?:[^/\s"]+\/)?t[a-z0-9]+)(?: ([^"]*))?"(?: reach="([^"]*)")?>(.*)$/;
-const PROMPT_PREFIX_RE = /^(?:PS\s+[^>]+>|❯|›|\$|%|#\s+(?=hc\s)|[●•▸]\s*(?:Ran|Running|Command|Exec)\s*[:(]?)\s*/i;
+const PROMPT_PREFIX_RE = /^(?:PS\s+[^>]+>|❯|›|\$|%|#\s+(?=hc(?:\.(?:exe|cmd|bat|com))?["']?\s)|[●•▸]\s*(?:Ran|Running|Command|Exec)\s*[:(]?)\s*/i;
 const PLACEHOLDER_RE = /^(?:<[^>]+>|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]+\}|%[A-Za-z_][A-Za-z0-9_]*%|\.\.\.)$/;
 const BARE_FILE_TARGET_RE = /\.(?:py|js|cjs|mjs|ts|tsx|jsx|rs|go|md|json|toml|ya?ml|css|html|ps1|sh|sql|txt|svg)$/i;
 const SHELL_NOISE_RUN_RE = /^(?:cargo|npm|pnpm|yarn|bun|pytest|python|python3|node|go|git|make|mvn|gradle|docker|curl|echo|ls|dir|cat|rg|grep|pwsh|powershell|bash|sh|cmd)$/i;
@@ -174,6 +174,107 @@ export function hashText(input) {
 }
 
 const normalizeSpace = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
+
+const AGENT_APP_ALIASES = {
+  "claude-code": ["claude", "claude-code", "claude code", "claude-cli"],
+  "claude-desktop": ["claude-desktop", "claude desktop"],
+  codex: ["codex", "codex-cli", "codex cli"],
+  gemini: ["gemini", "gemini-cli", "gemini cli"],
+  grokbuild: ["grokbuild", "grok-build", "grok build", "grokbuild-cli"],
+  opencode: ["opencode", "open-code", "open code"],
+  openclaw: ["openclaw", "open-claw", "open claw"],
+  hermes: ["hermes", "hermes-cli"],
+  pi: ["pi", "pi-cli"],
+  mcode: ["mcode", "minimax", "minimax-code", "minimax code", "minimax-cli"],
+  kimi: ["kimi", "kimi-code", "kimi code", "kimi-cli"],
+  dsh: ["dsh", "deepseek", "deepseek-harness", "deepseek harness", "deepseek-harness-cli"],
+  qoder: ["qoder", "qoder-cli", "qoder cli"],
+  agy: ["agy", "antigravity", "anti-gravity", "antigravity-cli"],
+  omp: ["omp", "oh-my-pi", "oh my pi", "oh-my-pi-cli"],
+  copilot: ["copilot", "copilot-cli", "github-copilot", "github copilot", "github-copilot-cli", "github copilot cli"],
+  workbuddy: ["workbuddy", "work-buddy", "work buddy"],
+  codebuddy: ["codebuddy", "codebuddy-cli", "code-buddy", "code buddy", "codebuddy cli"],
+  zcode: ["zcode", "z-code", "z code"],
+};
+
+function normalizeAgentKey(raw) {
+  return String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/\.(?:exe|cmd|bat|com|ps1|sh)$/i, "")
+    .replace(/[\s_-]+/g, "-");
+}
+
+const AGENT_APP_BY_ALIAS = new Map();
+for (const [app, aliases] of Object.entries(AGENT_APP_ALIASES)) {
+  for (const alias of aliases) AGENT_APP_BY_ALIAS.set(normalizeAgentKey(alias), app);
+}
+
+// Normalize one raw value (path, .exe/.cmd name, program key, alias) to a canonical app name.
+export function inferAgentApp(raw) {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim().toLowerCase();
+  if (!s) return null;
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return null;
+  const base = s.split(/[\\/]/).pop() || "";
+  for (const candidate of [base, s]) {
+    const cleaned = candidate.replace(/\.(?:exe|cmd|bat|com|ps1|sh)$/i, "").trim();
+    if (!cleaned) continue;
+    const app = AGENT_APP_BY_ALIAS.get(normalizeAgentKey(cleaned));
+    if (app) return app;
+  }
+  return null;
+}
+
+// Only accept a single executable path/name from a shell command string (never a full command line).
+function singleCommandCandidate(raw) {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim();
+  if (!s) return null;
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return null;
+  if (/\s/.test(s)) {
+    if (!/[\\/]/.test(s) || !/\.(?:exe|cmd|bat|com|ps1|sh)$/i.test(s)) return null;
+    if (/[|&;<>]/.test(s)) return null;
+  }
+  return s;
+}
+
+// Extract an agent app from every terminal/agent metadata shape Herdr exposes.
+// Shell metadata (pwsh.exe etc.) is ignored, so a parent running inside a shell
+// is identified by report/foreground/argv metadata rather than argv[0] alone.
+export function detectTerminalApp(term) {
+  if (!term || typeof term !== "object") return null;
+  const fg = term.foreground;
+  const program = term.program;
+  const candidates = [
+    term.report?.app,
+    term.report?.program,
+    term.status?.app,
+    term.app,
+    term.template,
+    program?.key,
+    program?.id,
+    program?.name,
+    program?.agent,
+    fg?.app,
+    singleCommandCandidate(fg?.command),
+    fg?.name,
+    fg?.argv?.[0],
+    term.argv?.[0],
+    term.name,
+  ];
+  for (const value of candidates) {
+    const app = inferAgentApp(value);
+    if (app) return app;
+  }
+  return null;
+}
 
 // Deterministic content ID shared across hc_send and hc_marker so both sides dedupe cleanly.
 export function pairContentKey(sender, recipient, text) {
@@ -317,22 +418,39 @@ export function tokenizeShell(input) {
 function buildTerminalIndex(liveTerminals = []) {
   const byAddr = new Map();
   const byName = new Map();
+  const byBareAddr = new Map();
   for (const t of liveTerminals) {
     if (!t?.address) continue;
     byAddr.set(t.address, t);
+    const bare = String(t.address).split("/").pop();
+    if (bare) {
+      if (!byBareAddr.has(bare)) byBareAddr.set(bare, t);
+      else if (byBareAddr.get(bare) !== t) byBareAddr.set(bare, null);
+    }
     if (typeof t.name === "string" && t.name.trim()) {
       const key = t.name.trim().toLowerCase();
       if (!byName.has(key)) byName.set(key, t.address);
     }
   }
-  return { byAddr, byName };
+  return { byAddr, byName, byBareAddr };
+}
+
+// Exact address first; otherwise accept a unique bare-ID match ignoring a machine prefix.
+function findTerminal(index, addr) {
+  if (!addr || !index) return null;
+  const exact = index.byAddr?.get(addr);
+  if (exact) return exact;
+  if (!index.byBareAddr || !ADDR_RE.test(addr)) return null;
+  const bare = String(addr).split("/").pop();
+  const match = bare ? index.byBareAddr.get(bare) : null;
+  return match || null;
 }
 
 function resolveTarget(raw, index, allowUnknownName = false) {
   const token = String(raw ?? "").trim();
   if (!token || PLACEHOLDER_RE.test(token)) return null;
   if (token.startsWith("-") || /^https?:\/\//i.test(token)) return null;
-  if (ADDR_RE.test(token)) return { address: token, label: index.byAddr.get(token)?.name || null };
+  if (ADDR_RE.test(token)) return { address: token, label: findTerminal(index, token)?.name || null };
   const mapped = index.byName.get(token.toLowerCase());
   if (mapped) return { address: mapped, label: token };
   if (allowUnknownName && !BARE_FILE_TARGET_RE.test(token) && /^[A-Za-z][A-Za-z0-9._-]{0,39}$/.test(token)) {
@@ -527,12 +645,40 @@ function splitOption(tok) {
   return { flag: tok.slice(0, eq), inlineVal: tok.slice(eq + 1) };
 }
 
-function parseHcSendTokens(tokens, owner, index, rawLine) {
+const HC_EXEC_NAME_RE = /^hc(?:\.(?:exe|cmd|bat|com))?$/i;
+
+function isHcExecutable(value) {
+  let s = String(value ?? "").trim();
+  if (!s) return false;
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  const base = s.split(/[\\/]/).pop() || "";
+  return HC_EXEC_NAME_RE.test(base);
+}
+
+// Match `hc [--json] send|run ...` where the executable may be `hc.exe` or a full path.
+function parseHcInvocation(tokens) {
+  if (!tokens?.length) return null;
+  if (!isHcExecutable(tokens[0].value)) return null;
+  let i = 1;
+  while (i < tokens.length) {
+    const { value, quoted } = tokens[i];
+    if (!quoted && (value === "--json" || value.startsWith("--json="))) { i++; continue; }
+    break;
+  }
+  if (i >= tokens.length) return null;
+  const verb = String(tokens[i].value || "").toLowerCase();
+  if (verb !== "send" && verb !== "run") return null;
+  return { verb, args: tokens.slice(i + 1) };
+}
+
+function parseHcSendTokens(args, owner, index, rawLine) {
   const positional = [];
   let afterDash = false;
   let on = null;
-  for (let i = 2; i < tokens.length; i++) {
-    const { value, quoted } = tokens[i];
+  for (let i = 0; i < args.length; i++) {
+    const { value, quoted } = args[i];
     if (!afterDash && !quoted && value === "--") {
       afterDash = true;
       continue;
@@ -540,7 +686,7 @@ function parseHcSendTokens(tokens, owner, index, rawLine) {
     if (!afterDash && !quoted && value.startsWith("-")) {
       const { flag, inlineVal } = splitOption(value);
       if (HC_SEND_VALUE_FLAGS.has(flag)) {
-        const val = inlineVal !== undefined ? inlineVal : tokens[++i]?.value;
+        const val = inlineVal !== undefined ? inlineVal : args[++i]?.value;
         if (flag === "--on" && val) on = val;
       }
       continue;
@@ -558,7 +704,7 @@ function parseHcSendTokens(tokens, owner, index, rawLine) {
     kind: "hc_send",
     command: "hc send",
     sender: owner,
-    senderLabel: index.byAddr.get(owner)?.name || null,
+    senderLabel: findTerminal(index, owner)?.name || null,
     recipient: target.address,
     recipientLabel: target.label,
     text,
@@ -566,16 +712,17 @@ function parseHcSendTokens(tokens, owner, index, rawLine) {
   };
 }
 
-function parseHcRunTokens(tokens, owner, index, rawLine) {
+function parseHcRunTokens(args, owner, index, rawLine) {
   let bg = false;
   let name = null;
   let cwd = null;
   let on = null;
   let parent = null;
+  let templateOverride = null;
   let afterDash = false;
   const positional = [];
-  for (let i = 2; i < tokens.length; i++) {
-    const { value, quoted } = tokens[i];
+  for (let i = 0; i < args.length; i++) {
+    const { value, quoted } = args[i];
     if (!afterDash && !quoted && value === "--") {
       afterDash = true;
       continue;
@@ -584,24 +731,41 @@ function parseHcRunTokens(tokens, owner, index, rawLine) {
       const { flag, inlineVal } = splitOption(value);
       if (flag === "--bg") { bg = true; continue; }
       if (HC_RUN_VALUE_FLAGS.has(flag)) {
-        const val = inlineVal !== undefined ? inlineVal : tokens[++i]?.value;
+        const val = inlineVal !== undefined ? inlineVal : args[++i]?.value;
         if (flag === "--name" && val) name = val;
         else if (flag === "--cwd" && val) cwd = val;
         else if (flag === "--on" && val) on = val;
         else if (flag === "--parent" && val) parent = val;
+        else if (flag === "--template" && val) templateOverride = val;
+        continue;
       }
+      const pEq = /^-p=(.*)$/.exec(value);
+      if (value === "-p" || pEq) {
+        if (positional.length >= 1) {
+          // Once the target command is known, -p belongs to that subcommand (e.g. `claude -p "task"`).
+          positional.push(value);
+          continue;
+        }
+        // Before the target, accept `-p <addr>` as shorthand for --parent and consume its value.
+        const val = pEq ? pEq[1] : args[++i]?.value;
+        if (val && ADDR_RE.test(val)) parent = val;
+        continue;
+      }
+      // Unknown flags after the target are subcommand arguments; before it they are ignored hc options.
+      if (positional.length >= 1) positional.push(value);
       continue;
     }
     positional.push(value);
   }
-  if (!positional.length) return null;
-  const cmdOrTemplate = positional[0];
-  const task = positional.slice(1).join(" ").trim();
-  const isForegroundSpawn = positional.length >= 2 && !SHELL_NOISE_RUN_RE.test(cmdOrTemplate) && Boolean(task);
+  const template = templateOverride || positional[0] || null;
+  if (!template) return null;
+  const taskArgs = templateOverride ? positional : positional.slice(1);
+  const task = taskArgs.join(" ").trim();
+  const isForegroundSpawn = taskArgs.length >= 1 && !SHELL_NOISE_RUN_RE.test(template) && Boolean(task);
   if (!bg && !name && !isForegroundSpawn) return null;
   if (task && PLACEHOLDER_RE.test(task)) return null;
   const sender = parent && ADDR_RE.test(parent) ? parent : owner;
-  const targetRaw = name || cmdOrTemplate;
+  const targetRaw = name || template;
   const fullTarget = on && !targetRaw.includes("/") ? `${on}/${targetRaw}` : targetRaw;
   const target = resolveTarget(fullTarget, index, true);
   if (!target) return null;
@@ -610,12 +774,12 @@ function parseHcRunTokens(tokens, owner, index, rawLine) {
     kind: "hc_spawn",
     command: "hc run",
     sender,
-    senderLabel: index.byAddr.get(sender)?.name || null,
+    senderLabel: findTerminal(index, sender)?.name || null,
     recipient: target.address,
-    recipientLabel: name || target.label || cmdOrTemplate,
-    template: cmdOrTemplate,
+    recipientLabel: name || target.label || template,
+    template,
     cwd: cwd || null,
-    text: task || `Spawned ${cmdOrTemplate}`,
+    text: task || `Spawned ${template}`,
     rawCommand: rawLine.slice(0, 500),
   };
 }
@@ -646,11 +810,15 @@ export function parseHcCommands(lines, ownerAddress, liveTerminals = [], prebuil
   for (const raw of lines) {
     const rawTrim = String(raw ?? "").trim();
     if (!rawTrim || /^(?:\/\/|<!--|\*|-\s+use\b|\d+\.\s+)/i.test(rawTrim)) continue;
-    // Skip shell comments except root prompt `# hc send/run`.
-    if (/^#\s+/.test(rawTrim) && !/^#\s+hc\s+(?:send|run)\b/i.test(rawTrim)) continue;
-    if (!/hc\s+(?:send|run)|agent_history\.py/i.test(rawTrim)) continue;
+    // Skip shell comments except root prompt `# hc send/run` (including hc.exe / --json forms).
+    if (/^#\s+/.test(rawTrim)) {
+      const body = rawTrim.replace(/^#\s+/, "").replace(/^&\s+/, "");
+      if (!parseHcInvocation(tokenizeShell(body).tokens)) continue;
+    }
+    if (!/\bhc(?:\.(?:exe|cmd|bat|com))?["']?\s/i.test(rawTrim) && !/agent_history\.py/i.test(rawTrim)) continue;
     const cleanedLine = stripPromptPrefix(rawTrim);
-    if (!cleanedLine || !/\bhc\s+(?:send|run)\b|agent_history\.py\s+--send-to/i.test(cleanedLine)) continue;
+    if (!cleanedLine) continue;
+    if (!/\bhc(?:\.(?:exe|cmd|bat|com))?["']?\s/i.test(cleanedLine) && !/agent_history\.py\s+--send-to/i.test(cleanedLine)) continue;
     const relay = parseDiyRelay(cleanedLine, ownerAddress, index);
     if (relay) {
       found.push(relay);
@@ -659,16 +827,13 @@ export function parseHcCommands(lines, ownerAddress, liveTerminals = [], prebuil
     for (const seg of splitShellSegments(cleanedLine)) {
       let part = stripPromptPrefix(seg).replace(/^&\s+/, "");
       if (part.startsWith("(") && part.endsWith(")")) part = part.slice(1, -1).trim();
-      if (!/^hc\s+(?:send|run)\b/i.test(part)) continue;
       const { tokens, closed } = tokenizeShell(part);
-      if (!closed || tokens.length < 3) continue;
-      if (tokens[0].value.toLowerCase() !== "hc") continue;
-      const verb = tokens[1].value.toLowerCase();
-      const parsed = verb === "send"
-        ? parseHcSendTokens(tokens, ownerAddress, index, part)
-        : verb === "run"
-          ? parseHcRunTokens(tokens, ownerAddress, index, part)
-          : null;
+      if (!closed) continue;
+      const invocation = parseHcInvocation(tokens);
+      if (!invocation) continue;
+      const parsed = invocation.verb === "send"
+        ? parseHcSendTokens(invocation.args, ownerAddress, index, part)
+        : parseHcRunTokens(invocation.args, ownerAddress, index, part);
       if (parsed) found.push(parsed);
     }
   }
@@ -684,7 +849,7 @@ export function parseHcMarkers(lines, ownerAddress, liveTerminals = [], prebuilt
     const open = MARKER_OPEN_RE.exec(raw);
     if (!open) continue;
     const sender = open[1];
-    const senderLabel = (open[2] || index.byAddr.get(sender)?.name || "").trim() || null;
+    const senderLabel = (open[2] || findTerminal(index, sender)?.name || "").trim() || null;
     const reach = open[3] || null;
     const rest = open[4];
     const closeIdx = rest.indexOf("</hc>");
@@ -718,7 +883,7 @@ export function parseHcMarkers(lines, ownerAddress, liveTerminals = [], prebuilt
       sender,
       senderLabel,
       recipient: ownerAddress,
-      recipientLabel: index.byAddr.get(ownerAddress)?.name || null,
+      recipientLabel: findTerminal(index, ownerAddress)?.name || null,
       reach,
       text: body,
     });
@@ -762,8 +927,13 @@ export function collectSpawnRecords(liveTerminals = [], now = Date.now(), prebui
 
 export function enrichRecord(record, liveTerminals = [], now = Date.now(), prebuiltIndex = null) {
   const index = prebuiltIndex || buildTerminalIndex(liveTerminals);
-  const senderTerm = index.byAddr.get(record.sender);
-  const recipientTerm = index.byAddr.get(record.recipient);
+  const senderTerm = findTerminal(index, record.sender);
+  const recipientTerm = findTerminal(index, record.recipient);
+  const isSpawn = record.kind === "hc_spawn" || record.kind === "spawn_agent";
+  // Never infer senderApp from a spawn template: that template describes the child.
+  const senderApp = record.senderApp || detectTerminalApp(senderTerm) || null;
+  const recipientApp = record.recipientApp || detectTerminalApp(recipientTerm)
+    || (isSpawn ? inferAgentApp(record.template) : null) || null;
   const files = extractFileRefs(record.text);
   const review = detectReview(record);
   const cwd = record.cwd || senderTerm?.cwd || recipientTerm?.cwd || null;
@@ -773,6 +943,8 @@ export function enrichRecord(record, liveTerminals = [], now = Date.now(), prebu
     time: Number.isFinite(record.time) ? record.time : now,
     senderLabel: record.senderLabel || senderTerm?.name || null,
     recipientLabel: record.recipientLabel || recipientTerm?.name || null,
+    senderApp,
+    recipientApp,
     cwd,
     files,
     isReview: review.isReview,
@@ -806,6 +978,8 @@ export function mergeA2ARecords(existing = [], incoming = [], clearedIds = new S
     }
     const senderLabel = prev.senderLabel || item.senderLabel || null;
     const recipientLabel = prev.recipientLabel || item.recipientLabel || null;
+    const senderApp = prev.senderApp || item.senderApp || null;
+    const recipientApp = prev.recipientApp || item.recipientApp || null;
     const cwd = prev.cwd || item.cwd || null;
     const reach = prev.reach || item.reach || null;
     const files = prev.files?.length ? prev.files : (item.files ?? []);
@@ -817,6 +991,8 @@ export function mergeA2ARecords(existing = [], incoming = [], clearedIds = new S
     if (
       senderLabel !== (prev.senderLabel ?? null) ||
       recipientLabel !== (prev.recipientLabel ?? null) ||
+      senderApp !== (prev.senderApp ?? null) ||
+      recipientApp !== (prev.recipientApp ?? null) ||
       cwd !== (prev.cwd ?? null) ||
       reach !== (prev.reach ?? null) ||
       files.length !== (prev.files?.length ?? 0) ||
@@ -830,6 +1006,8 @@ export function mergeA2ARecords(existing = [], incoming = [], clearedIds = new S
         ...prev,
         senderLabel,
         recipientLabel,
+        senderApp,
+        recipientApp,
         cwd,
         reach,
         files,

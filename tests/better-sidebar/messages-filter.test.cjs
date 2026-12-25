@@ -6,6 +6,17 @@ const vm = require("node:vm");
 
 const runtime = path.join(__dirname, "../../mods/better-sidebar");
 
+// Real a2a.js helpers evaluated once in an isolated context (no Herdr runtime needed).
+const a2aHelpers = (() => {
+  const source = fs.readFileSync(path.join(runtime, "views/a2a.js"), "utf8")
+    .replace(/^import\s+[\s\S]*?;\r?\n/gm, "").replaceAll("export ", "");
+  const sandbox = vm.createContext({
+    Map, Set, Math, Date, JSON, Promise, Number, String, Boolean, Array, Object, RegExp, console,
+  });
+  vm.runInContext(source + "\nglobalThis.__helpers = { inferAgentApp, detectTerminalApp };", sandbox);
+  return sandbox.__helpers;
+})();
+
 // Minimal element proxy: records children, ids, click handlers and plain props.
 function element() {
   const node = { nodes: [], handlers: {}, props: {} };
@@ -20,6 +31,9 @@ function element() {
         if (key === "on_click") target.handlers.click = args[0];
         if (key === "on_key_down") target.handlers.keyDown = args[0];
         if (key === "tooltip") target.props.tooltip = args[0];
+        else if (key === "flex_none") target.props.flex_none = true;
+        else if (key === "track_scroll") target.props.trackScroll = args[0];
+        else if (key === "overflow_y_scrollbar") target.props.overflow_y_scrollbar = true;
         else if (typeof args[0] === "string" && args[0].length <= 40) target.props[key] = args[0];
         else if (typeof args[0] === "number" || typeof args[0] === "boolean") target.props[key] = args[0];
         return proxy;
@@ -89,16 +103,17 @@ const ctxObj = {
   spawn(fn) { return fn(ctxObj); },
 };
 
-function harness({ records = [], liveTerms = [], glyph = fakeGlyph } = {}) {
+function harness({ records = [], liveTerms = [], liveAgents = null, glyph = fakeGlyph } = {}) {
   const state = {
     records: [...records],
     liveTerms: [...liveTerms],
-    liveAgents: liveTerms.map((t) => ({ address: t.address, title: t.name, tab_name: t.name, space_name: "s", status: "idle" })),
+    liveAgents: liveAgents ?? liveTerms.map((t) => ({ address: t.address, title: t.name, tab_name: t.name, space_name: "s", status: "idle" })),
     picked: [],
   };
   const context = {
     Date, JSON, Map, Set, Math, Number, Object, Array, String, Boolean, Promise, WeakMap, Error, RegExp, console,
     div: element, svg: (p) => { const e = element(); e.props.svg = p; return e; }, v_flex: element, h_flex: element,
+    ScrollHandle: { new: () => ({}) },
     Input: { new: () => element() },
     InputState: {
       new(opts) {
@@ -156,6 +171,8 @@ function harness({ records = [], liveTerms = [], glyph = fakeGlyph } = {}) {
     cachedA2ARecords: () => state.records,
     clearA2ALog: async () => {},
     scanAndPersistA2A: async () => ({ records: state.records }),
+    inferAgentApp: a2aHelpers.inferAgentApp,
+    detectTerminalApp: a2aHelpers.detectTerminalApp,
     // Pure helpers the view uses directly; the real a2a.js is not re-evaluated per harness
     // to avoid duplicate state across synthetic runs.
     buildThreads: buildThreadsStub,
@@ -177,7 +194,7 @@ function harness({ records = [], liveTerms = [], glyph = fakeGlyph } = {}) {
       gemini: "Gemini CLI", openclaw: "OpenClaw", opencode: "OpenCode",
     })[app] ?? "Unknown",
   };
-  const api = runFile("views/messages.js", ["Messages", "AGENT_TYPES", "agentType", "glyph", "agentDisplayName", "formatTargetCwd", "formatTargetLabel", "draftKeyAction"]);
+  const api = runFile("views/messages.js", ["Messages", "AGENT_TYPES", "agentType", "glyph", "customRange", "timeBoundsFor", "agentDisplayName", "formatTargetCwd", "formatTargetLabel", "draftKeyAction"]);
   const mod = new api.Messages();
   mod.init({}, ctxObj);
   mod.a2a = state.records; // skip watcher load: feed synthetic records directly
@@ -219,50 +236,100 @@ test("agentType maps templates/programs to canonical agent types", () => {
   assert.ok(h2.api.glyph("codex", 12, { dim: "d", muted: "m" }));
 });
 
-test("Sources controls sit at the top of the main panel and stay reachable", async () => {
+test("agentType recognizes hyphenated aliases and display names for all agents", () => {
+  const { api } = harness();
+  const cases = [
+    ["grok-build", "grokbuild"],
+    ["Grok Build", "grokbuild"],
+    ["kimi-code", "kimi"],
+    ["Kimi Code", "kimi"],
+    ["github-copilot", "copilot"],
+    ["copilot-cli", "copilot"],
+    ["GitHub Copilot CLI", "copilot"],
+    ["qoder-cli", "qoder"],
+    ["Qoder CLI", "qoder"],
+    ["oh-my-pi", "omp"],
+    ["Oh My Pi", "omp"],
+    ["deepseek-harness", "dsh"],
+    ["DeepSeek Harness", "dsh"],
+    ["minimax-code", "mcode"],
+    ["MiniMax Code", "mcode"],
+    ["codebuddy-cli", "codebuddy"],
+    ["CodeBuddy CLI", "codebuddy"],
+    ["workbuddy", "workbuddy"],
+    ["WorkBuddy", "workbuddy"],
+    ["zcode", "zcode"],
+    ["ZCode", "zcode"],
+    ["hermes", "hermes"],
+    ["Hermes", "hermes"],
+    ["pi", "pi"],
+    ["Pi", "pi"],
+    ["opencode", "opencode"],
+    ["OpenCode", "opencode"],
+    ["gemini-cli", "gemini"],
+    ["Gemini CLI", "gemini"],
+    ["claude-desktop", "claude-desktop"],
+    ["Claude Desktop", "claude-desktop"],
+    ["openclaw", "openclaw"],
+    ["C:\\Tools\\kimi-code.exe", "kimi"],
+  ];
+  for (const [raw, expected] of cases) {
+    assert.equal(api.agentType(raw), expected, `agentType(${raw})`);
+  }
+  const terminal = { address: "t1", state: "live", argv: ["pwsh.exe"], report: { app: "grok-build" } };
+  const map = harness({ records: [], liveTerms: [terminal] }).mod.appByAddress([], [terminal]);
+  assert.equal(map.get("t1"), "grokbuild");
+});
+
+test("Sources import UI and thread tree are removed; Clear A2A and Scan stay in the header", async () => {
   const { mod } = harness({ records, liveTerms });
-  mod.expect = null;
   const tree = mod.render();
   const box = tree;
   const idx = (pred) => box.nodes.findIndex(pred);
-  const headerIdx = idx((n) => (n.nodes || []).some((c) => c.id === "msg-sources"));
-  const agentRowIdx = idx((n) => n.id === "msg-agent-row");
-  assert.ok(headerIdx === 0, "header row first");
-  assert.equal(agentRowIdx, 1, "agent icon filter row is at the top, right under the header");
-  // Sources panel content is visible by default at the top (before the search field row).
-  assert.ok(find(tree, "msg-codex"), "codex file picker");
-  assert.ok(find(tree, "msg-claude"), "claude file picker");
-  assert.ok(find(tree, "msg-markers"), "Herdr markers");
-  assert.equal(find(tree, "msg-clear-a2a"), undefined);
-  find(tree, "msg-sources").handlers.click({}, ctxObj);
-  const details = mod.render();
-  assert.ok(find(details, "msg-clear-a2a"));
-  assert.ok(find(details, "msg-reset"), "Clear sources");
-  assert.ok(find(details, "msg-root"), "root thread input");
-  assert.ok(find(details, "msg-tree"), "Load tree");
-  const codexIdx = idx(n => (n.nodes || []).some(c => c.id === "msg-codex"));
-  const searchIdx = idx(n => n.nodes?.length === 1 && n.nodes[0].id === "msg-search");
-  assert.ok(codexIdx > 0 && codexIdx < searchIdx);
-  find(details, "msg-sources").handlers.click({}, ctxObj);
-  assert.ok(find(mod.render(), "msg-codex"));
-  assert.equal(find(mod.render(), "msg-tree"), undefined);
+  const headerIdx = idx((n) => (n.nodes || []).some((c) => c.id === "msg-scan"));
+  const filterRowIdx = idx((n) => n.id === "msg-range-row");
+  assert.equal(headerIdx, 0, "header row first");
+  assert.equal(filterRowIdx, 1, "Usage-style filter row is at the top, right under the header");
+  for (const id of ["msg-scan", "msg-clear-a2a", "msg-refresh", "msg-date-trigger", "msg-agent-trigger", "msg-party-trigger"]) {
+    assert.ok(find(tree, id), id + " present");
+  }
+  for (const id of ["msg-sources", "msg-codex", "msg-claude", "msg-markers", "msg-reset", "msg-root", "msg-tree"]) {
+    assert.equal(find(tree, id), undefined, id + " removed");
+  }
+  const plain = text(tree);
+  assert.doesNotMatch(plain, /\bSources\b|\bLoad tree\b|Codex \+|Claude \+|\bHerdr\b/);
+  assert.equal(findAll(tree, (n) => n?.props?.accessibility_label === "More").length, 0, "More toggle removed");
+  const clear = find(tree, "msg-clear-a2a");
+  assert.match(clear.props.tooltip, /Clear saved A2A log/i);
+  clear.handlers.click({}, ctxObj);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.match(mod.info, /Cleared saved A2A log/i);
 });
 
-test("agent icon row lists each type with its glyph and filters in both directions", () => {
+test("Usage-style agent dropdown multi-selects agents and filters in both directions", () => {
   const { mod } = harness({ records, liveTerms });
   const tree = mod.render();
-  const row = find(tree, "msg-agent-row");
-  assert.ok(row, "agent row present");
+  const row = find(tree, "msg-range-row");
+  assert.ok(row, "filter row present");
+  find(tree, "msg-agent-trigger").handlers.click({}, ctxObj);
+  assert.ok(mod.agentMenuScroll, "ScrollHandle created when opening agents dropdown");
+  const openTree = mod.render();
+  assert.ok(find(openTree, "msg-popover"), "floating popover rendered");
+  const list = find(openTree, "msg-agent-list");
+  assert.ok(list, "agent list present");
+  assert.equal(list.props.flex_none, true);
+  assert.equal(typeof list.props.h, "number");
+  assert.equal(list.props.trackScroll, mod.agentMenuScroll);
   for (const [app, glyphApp] of [["claude-code", "claude"], ["codex", "codex"], ["agy", "agy"]]) {
-    const btn = find(tree, "msg-agent-" + app);
-    assert.ok(btn, "button for " + app);
-    const g = glyphs(btn);
+    const opt = find(openTree, "msg-agent-option-" + app);
+    assert.ok(opt, "option for " + app);
+    const g = glyphs(opt);
     assert.equal(g.length, 1);
     assert.equal(g[0].props.glyphApp, glyphApp);
   }
   const all = () => mod.timeline();
-  // t2 is claude-code: covers t1→t2 (spawn + send) and t2→t1 (reverse marker).
-  find(tree, "msg-agent-claude-code").handlers.click({}, ctxObj);
+  // Single select claude-code: covers t1→t2 (spawn + send) and t2→t1 (reverse marker).
+  find(openTree, "msg-agent-option-claude-code").handlers.click({}, ctxObj);
   assert.deepEqual([...all()].map((m) => m.id).sort(), ["r1", "r2", "r3"]);
   // Threads mode shows only the t1↔t2 thread.
   assert.equal(mod.mode, "Threads");
@@ -270,20 +337,55 @@ test("agent icon row lists each type with its glyph and filters in both directio
   const history = text(find(th, "msg-history"));
   assert.match(history, /t1\s+→\s+t2/);
   assert.doesNotMatch(history, /t1\s+→\s+t3/);
-  // Codex: t1 is the codex lead; both directions of the t1↔t3 and t1↔t9 threads match via sender.
-  mod.agentFilter = null;
-  find(mod.render(), "msg-agent-codex").handlers.click({}, ctxObj);
-  assert.deepEqual([...all()].map((m) => m.id).sort(), ["r1", "r2", "r3", "r4", "r5", "r6", "r7"]);
-  // agy: only the t1↔t3 conversation plus the spawn that owns the t3 template.
-  find(mod.render(), "msg-agent-agy").handlers.click({}, ctxObj);
+  // Multi-select claude-code + agy: matches both t1↔t2 and t1↔t3 conversations.
+  find(th, "msg-agent-option-agy").handlers.click({}, ctxObj);
+  assert.deepEqual([...all()].map((m) => m.id).sort(), ["r1", "r2", "r3", "r4", "r5"]);
+  // Toggle claude-code off -> only agy remains.
+  find(mod.render(), "msg-agent-option-claude-code").handlers.click({}, ctxObj);
   assert.deepEqual([...all()].map((m) => m.id).sort(), ["r4", "r5"]);
-  // Clicking the active chip again clears the filter; All also clears it.
-  find(mod.render(), "msg-agent-agy").handlers.click({}, ctxObj);
-  assert.equal(mod.agentFilter, null);
+  // Clear resets to all records and closes popover.
+  find(mod.render(), "msg-agent-clear").handlers.click({}, ctxObj);
+  assert.deepEqual([...mod.agentFilters], []);
+  assert.equal(mod.agentOpen, false);
   assert.equal(all().length, records.length);
-  find(mod.render(), "msg-agent-codex").handlers.click({}, ctxObj);
-  find(mod.render(), "msg-agent-all").handlers.click({}, ctxObj);
-  assert.equal(all().length, records.length);
+});
+
+test("Usage-style time range filter filters records by preset and custom dates", () => {
+  const now = Date.now();
+  const hour = 3600 * 1000;
+  const day = 24 * hour;
+  const timedRecords = [
+    { source: "a2a", session: "a2a", id: "t_now", kind: "hc_send", sender: "t1", recipient: "t2", text: "recent", time: now - 2 * hour },
+    { source: "a2a", session: "a2a", id: "t_3d", kind: "hc_send", sender: "t1", recipient: "t2", text: "three days", time: now - 3 * day },
+    { source: "a2a", session: "a2a", id: "t_10d", kind: "hc_send", sender: "t1", recipient: "t2", text: "ten days", time: now - 10 * day },
+    { source: "a2a", session: "a2a", id: "t_40d", kind: "hc_send", sender: "t1", recipient: "t2", text: "forty days", time: now - 40 * day },
+    { source: "a2a", session: "a2a", id: "t_none", kind: "hc_marker", sender: "t2", recipient: "t1", text: "undated", time: null },
+  ];
+  const { mod, api } = harness({ records: timedRecords, liveTerms });
+  // Default is All (includes undated).
+  assert.equal(mod.period, "all");
+  assert.equal(mod.timeline().length, 5);
+
+  find(mod.render(), "msg-date-trigger").handlers.click({}, ctxObj);
+  const dateTree = mod.render();
+  assert.ok(find(dateTree, "msg-date-menu"), "date menu rendered");
+  assert.ok(find(dateTree, "msg-calendar"), "calendar rendered");
+  find(dateTree, "msg-window-24h").handlers.click({}, ctxObj);
+  assert.deepEqual([...mod.timeline().map(m => m.id)], ["t_now"]);
+
+  mod.setPeriod("7d", ctxObj);
+  assert.deepEqual([...mod.timeline()].map(m => m.id).sort(), ["t_3d", "t_now"]);
+
+  mod.setPeriod("30d", ctxObj);
+  assert.deepEqual([...mod.timeline()].map(m => m.id).sort(), ["t_10d", "t_3d", "t_now"]);
+
+  // Custom range validation & filtering.
+  assert.equal(api.customRange("2026-12-20", "2026-12-10", new Date("2026-12-24T12:00:00")), null);
+  assert.equal(api.customRange("2026-12-20T25:00", "2026-12-21", new Date("2026-12-24T12:00:00")), null);
+  const valid = api.customRange("2026-12-20T09:00", "2026-12-24T12:00", new Date("2026-12-24T12:00:00"));
+  assert.ok(valid && valid.startMs < valid.endMs);
+  assert.equal(mod.setPeriod("all", ctxObj), true);
+  assert.equal(mod.timeline().length, 5);
 });
 
 test("timeline cards put From/To glyphs before both IDs", () => {
@@ -348,11 +450,12 @@ test("non-spawn thread title glyphs both parties and unknown agents fall back to
 test("exact ID selection isolates a single agent without changing the send target", () => {
   const { mod } = harness({ records, liveTerms });
   const initial = mod.target;
-  find(mod.render(), "msg-party").handlers.click({}, ctxObj);
+  find(mod.render(), "msg-party-trigger").handlers.click({}, ctxObj);
   find(mod.render(), "msg-party-t2").handlers.click({}, ctxObj);
   assert.deepEqual([...mod.timeline()].map(m => m.id).sort(), ["r1", "r2", "r3"]);
   assert.equal(mod.target, initial);
-  find(mod.render(), "msg-agent-all").handlers.click({}, ctxObj);
+  find(mod.render(), "msg-party-trigger").handlers.click({}, ctxObj);
+  find(mod.render(), "msg-party-all").handlers.click({}, ctxObj);
   assert.equal(mod.timeline().length, records.length);
 });
 test("the child template cannot identify its parent and imported histories retain their agent", () => {
@@ -443,4 +546,64 @@ test("messages sent by You render the user.svg avatar instead of a generic dot",
   const rendered = findAll(icon, (n) => n?.props?.svg === "mods/better-sidebar/icons/user.svg");
   assert.equal(rendered.length, 1);
   assert.equal(text(icon).includes("•"), false);
+});
+
+test("parent agents under a shell are detected from foreground/report metadata or agents()", () => {
+  const pwshLead = {
+    address: "t1", name: "lead", state: "live", argv: ["pwsh.exe"],
+    foreground: { name: "codex.exe", argv: ["C:\\Tools\\codex.exe"] },
+  };
+  const { mod } = harness({ records: [], liveTerms: [pwshLead] });
+  const fromForeground = mod.appByAddress(
+    [{ id: "s1", kind: "hc_send", sender: "t1", recipient: "t2" }],
+    [pwshLead],
+  );
+  assert.equal(fromForeground.get("t1"), "codex");
+  const reportLead = { address: "t8", state: "live", argv: ["pwsh.exe"], foreground: { name: "pwsh.exe" }, report: { app: "agy" } };
+  assert.equal(mod.appByAddress([], [reportLead]).get("t8"), "agy");
+
+  // agents() entries ({ address, app, program }) feed refreshAppMap and its cache signature.
+  const h = harness({ records: [], liveTerms: [], liveAgents: [{ address: "t5", app: "codex", program: "codex" }] });
+  const map1 = h.mod.refreshAppMap([], [{ address: "t5", app: "codex", program: "codex" }]);
+  assert.equal(map1.get("t5"), "codex");
+  const map2 = h.mod.refreshAppMap([], [{ address: "t5", app: "claude", program: "claude" }]);
+  assert.equal(map2.get("t5"), "claude-code", "agents() changes invalidate the cached app map");
+});
+
+test("persisted senderApp/recipientApp identify closed terminals without using child templates", () => {
+  const { mod } = harness();
+  const map = mod.appByAddress([
+    { id: "m1", kind: "hc_send", sender: "t1", recipient: "t2", senderApp: "codex", recipientApp: "claude-code" },
+    { id: "m2", kind: "hc_spawn", sender: "t1", recipient: "t3", template: "claude" },
+  ], []);
+  assert.equal(map.get("t1"), "codex");
+  assert.equal(map.get("t2"), "claude-code");
+  assert.equal(map.get("t3"), "claude-code");
+});
+
+test("ID and To dropdowns are fixed-height scroll containers with ScrollHandle", () => {
+  const { mod } = harness({ records, liveTerms });
+  mod.render();
+  find(mod.render(), "msg-party-trigger").handlers.click({}, ctxObj);
+  assert.ok(mod.partyScroll, "ScrollHandle created when opening IDs");
+  const tree = mod.render();
+  assert.ok(find(tree, "msg-popover"), "ID dropdown renders in floating popover");
+  const list = find(tree, "msg-party-list");
+  assert.ok(list, "party list present");
+  assert.equal(list.props.flex_none, true);
+  assert.equal(typeof list.props.h, "number");
+  assert.equal(list.props.trackScroll, mod.partyScroll);
+  const row = find(tree, "msg-party-t2");
+  assert.ok(row, "ID row present");
+  assert.equal(row.props.h, 25);
+  assert.equal(row.props.flex_none, true);
+
+  find(tree, "msg-to").handlers.click({}, ctxObj);
+  assert.ok(mod.agentsScroll, "ScrollHandle created when opening To");
+  const tree2 = mod.render();
+  const picker = find(tree2, "msg-agents");
+  assert.ok(picker, "To picker present");
+  assert.equal(picker.props.flex_none, true);
+  assert.equal(typeof picker.props.h, "number");
+  assert.equal(picker.props.trackScroll, mod.agentsScroll);
 });

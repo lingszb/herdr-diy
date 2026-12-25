@@ -1,8 +1,8 @@
 import { div, svg } from "gpui-kit";
-import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
-import { agents, appHome, checking, exec, hc, layout, openOverlay, pickFiles, run, shared, spaces, terminalRows, terminals, theme, window, writeTextFile } from "herdr";
+import { h_flex, v_flex, Input, InputState, ScrollHandle, Textarea, TextareaState } from "gpui-base";
+import { agents, appHome, checking, exec, hc, layout, openOverlay, run, shared, spaces, terminals, theme, window, writeTextFile } from "herdr";
 import { inspectAgent, sendToAgent } from "../transport.js";
-import { A2A_REV_KEY, buildThreads, cachedA2ARecords, clearA2ALog, detectReview, extractFileRefs, loadA2ALog, resolveFilePath, scanAndPersistA2A, watchA2A } from "./a2a.js";
+import { A2A_REV_KEY, buildThreads, cachedA2ARecords, clearA2ALog, detectReview, detectTerminalApp, extractFileRefs, inferAgentApp, loadA2ALog, resolveFilePath, scanAndPersistA2A, watchA2A } from "./a2a.js";
 import { findNode } from "./find-node.js";
 import * as agentIcons from "./agent-icons.js";
 
@@ -13,6 +13,95 @@ const kinds = {
 };
 const requests = new Set(["send_message", "followup_task", "spawn_agent", "hc_spawn"]);
 const key = m => JSON.stringify([m.source, m.session, m.id]);
+
+export const PERIODS = [
+  { id: "today", label: "Today" },
+  { id: "24h", label: "24h" },
+  { id: "7d", label: "7d" },
+  { id: "14d", label: "14d" },
+  { id: "30d", label: "30d" },
+  { id: "all", label: "All" },
+];
+const PERIOD_LABEL = { ...Object.fromEntries(PERIODS.map(p => [p.id, p.label])), custom: "Custom" };
+const MAX_CUSTOM_DAYS = 366;
+
+function dayKey(d) {
+  const pad = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function parseDay(text) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text ?? "");
+  return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
+}
+
+function parseCalendarDay(text) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text ?? "");
+  if (!m) return null;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (d.getFullYear() !== Number(m[1]) || d.getMonth() !== Number(m[2]) - 1 || d.getDate() !== Number(m[3])) return null;
+  return d;
+}
+
+function parseClockTime(text) {
+  const m = /^(\d{2}):(\d{2})$/.exec(String(text ?? "").trim());
+  if (!m) return null;
+  const hh = Number(m[1]), mm = Number(m[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return null;
+  return { hh, mm };
+}
+
+export function customRange(startText, endText, now = new Date()) {
+  const todayDate = parseCalendarDay(dayKey(now)) || new Date();
+  const sRaw = String(startText ?? "").trim();
+  const eRaw = String(endText ?? "").trim();
+  if (!sRaw) return null;
+  const sDate = parseCalendarDay(sRaw.slice(0, 10));
+  if (!sDate) return null;
+  const sHasTime = sRaw.includes("T");
+  const sTime = sHasTime ? parseClockTime(sRaw.slice(11)) : { hh: 0, mm: 0 };
+  if (!sTime) return null;
+  const startMs = new Date(sDate.getFullYear(), sDate.getMonth(), sDate.getDate(), sTime.hh, sTime.mm, 0, 0).getTime();
+
+  let endMs = null;
+  let end = "now";
+  if (eRaw && eRaw !== "now") {
+    const eDate = parseCalendarDay(eRaw.slice(0, 10));
+    if (!eDate) return null;
+    const eHasTime = eRaw.includes("T");
+    const eTime = eHasTime ? parseClockTime(eRaw.slice(11)) : { hh: 23, mm: 59 };
+    if (!eTime) return null;
+    endMs = new Date(eDate.getFullYear(), eDate.getMonth(), eDate.getDate(), eTime.hh, eTime.mm, 59, 999).getTime();
+    if (startMs > endMs) return null;
+    const maxSpan = MAX_CUSTOM_DAYS * 86400000;
+    if (endMs - startMs > maxSpan) return null;
+    end = eHasTime ? `${dayKey(eDate)}T${eRaw.slice(11)}` : dayKey(eDate);
+  } else {
+    if (startMs > now.getTime()) return null;
+    const maxSpan = MAX_CUSTOM_DAYS * 86400000;
+    if (todayDate.getTime() + 86400000 - startMs > maxSpan) return null;
+  }
+  const start = sHasTime ? `${dayKey(sDate)}T${sRaw.slice(11)}` : dayKey(sDate);
+  return { start, end, startMs, endMs };
+}
+
+export function timeBoundsFor(period, customStart = "", customEnd = "", nowMs = Date.now()) {
+  if (!period || period === "all") return { startMs: null, endMs: null };
+  const now = new Date(nowMs);
+  if (period === "24h") return { startMs: nowMs - 86400000, endMs: null };
+  if (period === "today") {
+    return { startMs: new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime(), endMs: null };
+  }
+  const days = period === "7d" ? 7 : period === "14d" ? 14 : period === "30d" ? 30 : 0;
+  if (days > 0) {
+    return { startMs: new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1)).getTime(), endMs: null };
+  }
+  if (period === "custom") {
+    const r = customRange(customStart, customEnd, now);
+    return r ? { startMs: r.startMs, endMs: r.endMs } : { startMs: null, endMs: null };
+  }
+  return { startMs: null, endMs: null };
+}
 
 // Read the attached view without scrolling it. A marker is a hint, never a trusted address.
 export function terminalMarkers(address, read) {
@@ -98,19 +187,15 @@ export const AGENT_TYPES = [
   { app: "gemini", glyphApp: "gemini", key: "gemini", label: "Gemini", name: "Gemini CLI" },
   { app: "openclaw", glyphApp: "openclaw", key: "openclaw", label: "OpenClaw", name: "OpenClaw" },
 ];
-const AGENT_ALIASES = [
-  [/^claude(?:[-_ ]?code)?$/, "claude-code"],
-  [/^codex(?:[-_ ]?cli)?$/, "codex"],
-  [/^(?:agy|antigravity)$/, "agy"],
-  [/^gemini(?:[-_ ]?cli)?$/, "gemini"],
-  [/^openclaw$/, "openclaw"],
-];
 export function agentType(raw) {
-  const s = typeof raw === "string" ? raw.trim().toLowerCase().replace(/\.exe$/, "") : "";
+  const canonical = typeof inferAgentApp === "function" ? inferAgentApp(raw) : null;
+  if (canonical) return canonical;
+  const s = typeof raw === "string" ? raw.trim().toLowerCase().replace(/\.(?:exe|cmd|bat|com|ps1|sh)$/, "") : "";
   if (!s) return null;
-  for (const [re, app] of AGENT_ALIASES) if (re.test(s)) return app;
   // Accept any other app type the shared glyph table knows, using its own name as key.
-  return Object.prototype.hasOwnProperty.call(agentIcons.APP_META, s) ? s : null;
+  if (Object.prototype.hasOwnProperty.call(agentIcons.APP_META, s)) return s;
+  const slug = s.replace(/[\s_]+/g, "-");
+  return Object.prototype.hasOwnProperty.call(agentIcons.APP_META, slug) ? slug : null;
 }
 
 // Map a record's spawn template / agent metadata / terminal program onto an agent type.
@@ -118,11 +203,35 @@ function recordAgent(m) {
   return agentType(m?.template) ?? agentType(m?.app) ?? agentType(m?.program) ?? agentType(m?.source);
 }
 
+// Detected from report/program/foreground/argv metadata (shell wrappers like pwsh.exe ignored),
+// then fall back to the glyph table for any app detectTerminalApp does not canonicalize.
 function terminalApp(term) {
   if (!term) return null;
-  const argv0 = Array.isArray(term.argv) && typeof term.argv[0] === "string" ? term.argv[0].split(/[\\/]/).pop() : null;
-  return agentType(term.report?.app) ?? agentType(term.status?.app) ?? agentType(term.app) ?? agentType(term.template) ?? agentType(term.program?.key) ?? agentType(term.program?.name)
-    ?? agentType(term.program?.agent) ?? agentType(argv0) ?? agentType(term.name);
+  const detected = typeof detectTerminalApp === "function" ? detectTerminalApp(term) : null;
+  if (detected) return detected;
+  const fgArgv0 = Array.isArray(term.foreground?.argv) ? term.foreground.argv[0] : null;
+  const argv0 = Array.isArray(term.argv) ? term.argv[0] : null;
+  return agentType(term.report?.app) ?? agentType(term.status?.app) ?? agentType(term.app)
+    ?? agentType(term.template) ?? agentType(term.program?.key) ?? agentType(term.program?.id)
+    ?? agentType(term.program?.name) ?? agentType(term.program?.agent)
+    ?? agentType(term.foreground?.app) ?? agentType(term.foreground?.name)
+    ?? agentType(fgArgv0) ?? agentType(argv0) ?? agentType(term.name);
+}
+
+// App type reported by an agents() entry ({ address, app, program }).
+function liveAgentApp(a) {
+  if (!a) return null;
+  const program = typeof a.program === "string" ? a.program : (a.program?.key ?? a.program?.name ?? a.program?.id);
+  return terminalApp(a) ?? agentType(program);
+}
+
+function newScrollHandle() {
+  try {
+    if (typeof ScrollHandle !== "undefined" && ScrollHandle && typeof ScrollHandle.new === "function") {
+      return ScrollHandle.new();
+    }
+  } catch {}
+  return null;
 }
 
 // The agent glyph from ./agent-icons.js, or a generic glyph when it is unavailable.
@@ -202,24 +311,36 @@ export class Messages {
     this._timelineCache = null;
     this._threadsCache = null;
     this._metaCache = new WeakMap();
-    this.sources = { codex: [], claude: [], root: "" };
     this.limit = 40;
     this.filter = "All";
-    this.agentFilter = null;
+    this.agentFilters = [];
     this.partyFilter = null;
+    this.period = "all";
+    this.customStart = "";
+    this.customEnd = "";
+    this.dateOpen = false;
+    this.agentOpen = false;
     this.partyOpen = false;
+    this.editingEnd = false;
+    this.timed = false;
+    this.follow = false;
+    this.rangeError = "";
+    this.month = new Date();
+    this.partyLimit = 40;
     this._appMap = null;
     this._renderMap = null;
-    this.showSources = false;
     this.mode = "Threads";
     this.openThreads = new Set();
     this.collapsedThreads = new Set();
     this.generation = 0;
     this.search = InputState.new({ placeholder: "Search text, agent, file or command" });
-    this.thread = InputState.new({ placeholder: "Codex root thread ID" });
     this.draft = TextareaState.new({ placeholder: "Message (Enter send · Shift+Enter newline)", rows: 1 });
     this.draft.set_auto_grow?.(1, 6);
     this.draft.set_soft_wrap?.(true);
+    this.dateDraftStart = InputState.new({ placeholder: "YYYY-MM-DD" });
+    this.dateDraftEnd = InputState.new({ placeholder: "YYYY-MM-DD" });
+    this.startTime = InputState.new({ placeholder: "00:00" });
+    this.endTime = InputState.new({ placeholder: "23:59" });
     this.search.on("change", (_e, cx) => { this.limit = 40; cx.notify(); });
     this.draft.on("change", (_e, cx) => cx.notify());
     if (checking()) return;
@@ -277,12 +398,12 @@ export class Messages {
     const generation = this.generation;
     const home = appHome();
     const cursors = Object.fromEntries(Object.entries(this.files).map(([id, file]) => [id, file.cursor]));
-    const request = JSON.stringify({ home, ...this.sources, cursors, stamp: this.stamp });
+    const request = JSON.stringify({ home, cursors, stamp: this.stamp });
     cx.spawn(async ctx => {
       try {
         const r = await exec("python", ["-I", "-B", "-X", "utf8", home + "/mods/better-sidebar/agent_history.py", "--panel", request], { timeout: 30000 });
         if (generation !== this.generation) return;
-        if (r.code !== 0) throw Error("Check Python, session paths and Codex thread ID.");
+        if (r.code !== 0) throw Error("Check Python and the Herdr app home.");
         const data = JSON.parse(r.stdout);
         this.files = mergeHistory(this.files, data);
         this._filesRev = (this._filesRev ?? 0) + 1;
@@ -294,24 +415,13 @@ export class Messages {
         const issues = (data.counts.missing || 0) + (data.counts.malformed || 0);
         this.issue = issues ? issues + " missing or invalid records" : "";
       } catch (e) {
-        if (generation === this.generation) this.issue = "History unavailable. Check Python and selected sources.";
+        if (generation === this.generation) this.issue = "History unavailable. Check Python and app data.";
       } finally {
         this.busy = false;
         if (this.again) { this.again = false; this.refresh(ctx); }
         ctx.notify();
       }
     });
-  }
-
-  readTerminal(a, cx) {
-    try {
-      const rows = terminalMarkers(a.address, terminalRows);
-      this.markers.set(a.address, rows);
-      this._markersRev = (this._markersRev ?? 0) + 1;
-      this.info = rows.length + " visible Herdr markers · original times unavailable";
-      this.reading = false;
-    } catch { this.info = "Terminal changed. Try reading again."; }
-    cx.notify();
   }
 
   openFile(ref, record) {
@@ -334,43 +444,6 @@ export class Messages {
       height: 0.78,
       props: { view: "file-preview", path: resolved, line: ref.line, endLine: ref.endLine },
     });
-  }
-
-  loadTree(cx) {
-    const typed = this.thread.value().trim();
-    const sessions = Object.values(this.files).map(f => f.cursor.session).filter(Boolean);
-    const root = typed || (sessions.length === 1 && this.sources.codex.length === 1 ? sessions[0] : "");
-    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(root)) {
-      this.issue = "Enter a Codex thread ID or select one Codex JSONL file first.";
-      cx.notify();
-      return;
-    }
-    this.thread.set_value(root);
-    this.sources.root = root;
-    this.reload(cx);
-  }
-
-  chooseFiles(type, cx) {
-    cx.spawn(async ctx => {
-      try {
-        const paths = await pickFiles({ prompt: "Choose " + type + " JSONL sessions", multiple: true });
-        if (!paths?.length) return;
-        if (paths.some(p => !/\.jsonl$/i.test(p))) throw Error("Choose JSONL files only.");
-        this.sources[type] = [...new Set([...this.sources[type], ...paths])];
-        this.reload(ctx);
-      } catch (e) { this.issue = String(e); ctx.notify(); }
-    });
-  }
-
-  reload(cx) {
-    this.generation++;
-    this.files = {};
-    this._filesRev = (this._filesRev ?? 0) + 1;
-    this.issue = "";
-    this.reading = false;
-    this.limit = 40;
-    this.refresh(cx);
-    cx.notify();
   }
 
   select(a, cx) {
@@ -452,8 +525,8 @@ export class Messages {
     return entry;
   }
 
-  // Address → agent type, from spawn templates on records and from live terminals.
-  appByAddress(records, liveTerminals) {
+  // Address → agent type, from spawn templates/persisted apps on records, live terminals and agents().
+  appByAddress(records, liveTerminals, liveAgents = []) {
     const map = new Map();
     // Spawn records are authoritative: the recipient of hc run carries its template;
     // process oldest → newest so the latest spawn wins.
@@ -464,6 +537,10 @@ export class Messages {
     for (const term of liveTerminals || []) {
       const app = terminalApp(term);
       if (app && term?.address && !map.has(term.address)) map.set(term.address, app);
+    }
+    for (const a of liveAgents || []) {
+      const app = liveAgentApp(a);
+      if (app && a?.address && !map.has(a.address)) map.set(a.address, app);
     }
     for (const r of records) {
       // A spawn template describes the child only. Never infer the parent from it.
@@ -476,15 +553,18 @@ export class Messages {
     return map;
   }
 
-  refreshAppMap(liveTerms) {
-    const sig = liveTerms.map(term => term.address + ":" + terminalApp(term)).join("|");
+  refreshAppMap(liveTerms, liveAgents = typeof agents === "function" ? agents() : []) {
+    const terms = Array.isArray(liveTerms) ? liveTerms : [];
+    const agentList = Array.isArray(liveAgents) ? liveAgents : [];
+    const sig = terms.map(term => (term?.address || "") + ":" + terminalApp(term)).join("|")
+      + "||" + agentList.map(a => (a?.address || "") + ":" + liveAgentApp(a)).join("|");
     const prev = this._appMap;
     const refs = [this.a2a, this.a2aRev, this.journal, this._journalRev, this.files, this._filesRev,
       this.markers, this._markersRev];
     if (prev?.sig === sig && refs.every((value, i) => prev.refs[i] === value)) return prev.map;
     const records = [...(this.a2a ?? []), ...(this.journal ?? []),
       ...Object.values(this.files ?? {}).flatMap(f => [...f.items.values()]), ...[...this.markers.values()].flat()];
-    const map = this.appByAddress(records, liveTerms);
+    const map = this.appByAddress(records, terms, agentList);
     const parties = new Set();
     for (const m of records) {
       for (const id of [m.sender, m.recipient]) {
@@ -509,9 +589,11 @@ export class Messages {
     return apps;
   }
 
-  recordMatchesAgent(m, appMap, agentFilter) {
-    if (!agentFilter) return true;
-    return this.recordApps(m, appMap).has(agentFilter);
+  recordMatchesAgent(m, appMap, agentFilters) {
+    const list = Array.isArray(agentFilters) ? agentFilters : (agentFilters ? [agentFilters] : []);
+    if (!list.length) return true;
+    const apps = this.recordApps(m, appMap);
+    return list.some(a => apps.has(a));
   }
 
   // Keep the local user distinct from the receiving agent.
@@ -520,7 +602,7 @@ export class Messages {
     const mapped = appMap.get(id);
     if (mapped) return mapped;
     if (!record) return null;
-    if (record.recipient === id) return recordAgent(record) ?? null;
+    if (record.recipient === id) return agentType(record.recipientApp) ?? recordAgent(record) ?? null;
     if (record.sender === id) return agentType(record.senderApp) ?? null;
     return null;
   }
@@ -532,7 +614,7 @@ export class Messages {
     const spawn = records
       .filter(r => (r.kind === "hc_spawn" || r.kind === "spawn_agent") && r.recipient === id)
       .sort((a, b) => (b.time || 0) - (a.time || 0))[0];
-    return spawn ? recordAgent(spawn) : null;
+    return spawn ? (agentType(spawn.recipientApp) ?? recordAgent(spawn)) : null;
   }
 
   partyIcon(id, record, appMap, t, size = 12) {
@@ -559,12 +641,12 @@ export class Messages {
       .child(div().min_w(0).truncate().font_medium().text_color(color).child(to));
   }
 
-  // Fixed common chips first, then any other known app type present in the records.
-  agentChips() {
+  // All known agent options for the multi-select dropdown: common defaults first, then any present in records/maps.
+  agentOptions() {
     const chips = [...AGENT_TYPES];
     const known = new Set(chips.map(c => c.app));
     const meta = agentIcons.APP_META ?? {};
-    const apps = new Set([...(this._appMap?.map?.values() ?? [])]);
+    const apps = new Set([...(this._appMap?.map?.values() ?? []), ...(this.agentFilters ?? [])]);
     for (const app of apps) {
       if (!app || known.has(app)) continue;
       const name = meta[app]?.name ?? app;
@@ -573,37 +655,315 @@ export class Messages {
     return chips;
   }
 
-  // One tap filters both messages and threads by an agent type (either direction).
-  agentFilterRow(t) {
-    const row = h_flex().id("msg-agent-row").flex_none().flex_wrap().gap(4).items_center();
-    row.child(button("agent-all", "All", cx => {
-      this.agentFilter = this.partyFilter = null; this.partyOpen = false; this.limit = 40; cx.notify();
-    }, t, !this.agentFilter && !this.partyFilter));
-    for (const a of this.agentChips()) {
-      const active = this.agentFilter === a.app;
-      const color = active ? t.accent : t.muted;
-      row.child(h_flex().id("msg-agent-" + a.app).flex_none().rounded(6).px(6).py(2).gap(3).items_center()
-        .accessibility_label(a.name).tooltip("Filter " + a.name + " (From or To)")
-        .bg(active ? t.accent + "18" : t.chrome).text_color(color)
+  agentChips() {
+    return this.agentOptions();
+  }
+
+  rangeLabel() {
+    if (this.period === "custom") return this.customStart.replace("T", " ") + " → " + this.customEnd.replace("T", " ");
+    return PERIOD_LABEL[this.period] || this.period;
+  }
+
+  setPeriod(period, cx, custom = null) {
+    if (period === "custom") {
+      const r = customRange(custom?.start, custom?.end);
+      if (!r) return false;
+      this.period = "custom";
+      this.customStart = r.start;
+      this.customEnd = r.end;
+    } else {
+      this.period = period;
+      this.customStart = "";
+      this.customEnd = "";
+    }
+    this.dateOpen = false;
+    this.rangeError = "";
+    this.limit = 40;
+    cx?.notify?.();
+    return true;
+  }
+
+  setAgents(nextApps, cx, close = false) {
+    this.agentFilters = [...new Set((nextApps ?? []).filter(Boolean))];
+    if (this.agentFilters.length) this.partyFilter = null;
+    if (close) this.agentOpen = false;
+    this.limit = 40;
+    cx?.notify?.();
+  }
+
+  toggleAgent(app, cx) {
+    const cur = this.agentFilters ?? [];
+    const next = cur.includes(app) ? cur.filter(a => a !== app) : [...cur, app];
+    this.setAgents(next, cx, false);
+  }
+
+  editRange() {
+    const now = new Date();
+    const start = this.customStart || dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6));
+    const end = this.customEnd || dayKey(now);
+    this.dateDraftStart.set_value(start.slice(0, 10));
+    this.dateDraftEnd.set_value(end === "now" ? dayKey(now) : end.slice(0, 10));
+    this.startTime.set_value(start.slice(11) || "00:00");
+    this.endTime.set_value(end.slice(11) || now.toTimeString().slice(0, 5));
+    this.timed = start.includes("T");
+    this.follow = end === "now";
+    this.editingEnd = false;
+    this.month = parseDay(start.slice(0, 10)) || new Date();
+    this.rangeError = "";
+  }
+
+  dateInput(id, state, t) {
+    return div().id(id).flex_1().min_w(0).h(28).px(6).rounded(5).border_1().border_color(t.border)
+      .bg(t.background)
+      .child(Input.new(state).h_full().text_size(12).text_color(t.foreground));
+  }
+
+  calendar(t) {
+    const today = dayKey(new Date());
+    const y = this.month.getFullYear(), m = this.month.getMonth();
+    const move = (delta, cx) => { this.month = new Date(y, m + delta, 1); cx.notify(); };
+    const first = new Date(y, m, 1).getDay();
+    const a = this.dateDraftStart.value(), b = this.follow ? today : this.dateDraftEnd.value();
+    const grid = v_flex().gap(2).flex_none().id("msg-calendar");
+    grid.child(h_flex().flex_none().items_center()
+      .child(button("month-prev", "‹", cx => move(-1, cx), t))
+      .child(div().flex_1().text_center().text_size(12).child(dayKey(this.month).slice(0, 7)))
+      .child(button("month-next", "›", cx => move(1, cx), t, false, dayKey(new Date(y, m + 1, 1)) > today)));
+    grid.child(h_flex().flex_none().children(["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"].map(
+      day => div().flex_1().text_center().text_size(10).text_color(t.muted).child(day))));
+    for (let week = 0; week < 6; week++) {
+      const r = h_flex().flex_none().gap(2);
+      for (let i = 0; i < 7; i++) {
+        const d = new Date(y, m, week * 7 + i - first + 1);
+        const k = dayKey(d), edge = k === a || k === b;
+        r.child(div().id("msg-day-" + k).flex_1().h(21).rounded(4).text_center().text_size(11)
+          .bg(edge ? t.accent + "24" : k > a && k < b ? t.accent + "0e" : (t.popover || t.chrome))
+          .text_color(k > today || d.getMonth() !== m ? t.dim : edge ? t.accent : t.foreground)
+          .accessibility_label(k)
+          .when(k <= today, el => el.cursor_pointer().hover(s => s.bg(t.hover)).on_click((_e, cx) => {
+            cx.stop_propagation();
+            if (this.editingEnd) {
+              this.follow = false;
+              this.dateDraftEnd.set_value(k);
+            } else {
+              this.dateDraftStart.set_value(k);
+              if (k > b) this.dateDraftEnd.set_value(k);
+            }
+            this.editingEnd = !this.editingEnd;
+            this.rangeError = "";
+            cx.notify();
+          })).child(String(d.getDate())));
+      }
+      grid.child(r);
+    }
+    return grid;
+  }
+
+  renderDateDropdown(t) {
+    const open = this.dateOpen;
+    const label = this.period === "custom" ? "Custom" : this.rangeLabel();
+    return h_flex().id("msg-date-trigger").flex_none().h(28).px(9).gap(6).rounded(6).items_center()
+      .bg(open ? t.hover : t.chrome).border_1().border_color(t.border).cursor_pointer()
+      .accessibility_label("Time range: " + this.rangeLabel()).tooltip("Time range: " + this.rangeLabel())
+      .hover(s => s.bg(t.hover))
+      .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+      .on_click((_e, cx) => {
+        cx?.stop_propagation?.();
+        this.dateOpen = !this.dateOpen;
+        if (this.dateOpen) this.editRange();
+        this.agentOpen = this.partyOpen = false;
+        cx?.notify?.();
+      })
+      .child(div().text_size(12).text_color(this.period !== "all" ? t.accent : t.foreground).child(label))
+      .child(div().text_size(10).text_color(t.muted).child(open ? "▴" : "▾"));
+  }
+
+  renderDateMenu(t) {
+    const menu = v_flex().id("msg-date-menu").flex_none().gap(5);
+    menu.child(h_flex().flex_none().flex_wrap().gap(3).children(PERIODS.map(p =>
+      button("window-" + p.id, p.label, cx => this.setPeriod(p.id, cx), t, this.period === p.id))));
+    for (const end of [false, true]) {
+      const date = end ? this.dateDraftEnd : this.dateDraftStart;
+      const id = end ? "date-end" : "date-start";
+      const locked = end && this.timed && this.follow;
+      menu.child(h_flex().flex_none().items_center().gap(4)
+        .child(button(id + "-pick", end ? "End" : "Start", cx => {
+          this.editingEnd = end;
+          this.month = parseCalendarDay(date.value()) || new Date();
+          cx.notify();
+        }, t, this.editingEnd === end))
+        .when(locked, el => el.child(div().text_size(12).text_color(t.accent).child("Now")))
+        .when(!locked, el => el.child(this.dateInput("msg-" + id, date, t)))
+        .when(!locked && this.timed, el => el.child(div().w(69).flex_none().flex().child(
+          this.dateInput("msg-" + id + "-time", end ? this.endTime : this.startTime, t)))));
+    }
+    menu.child(h_flex().flex_none().gap(4).flex_wrap()
+      .child(button("time", this.timed ? "✓ Time" : "+ Time", cx => {
+        this.timed = !this.timed;
+        this.follow = false;
+        cx.notify();
+      }, t, this.timed))
+      .when(this.timed, el => el.child(button("now", this.follow ? "✓ Follow now" : "Follow now",
+        cx => { this.follow = !this.follow; cx.notify(); }, t, this.follow))));
+    menu.child(this.calendar(t));
+    if (this.rangeError) menu.child(div().text_size(11).text_color(t.blocked).child(this.rangeError));
+    menu.child(h_flex().flex_none().gap(5).justify_end()
+      .child(button("date-cancel", "Cancel", cx => { this.dateOpen = false; cx.notify(); }, t))
+      .child(button("date-apply", "Apply", cx => {
+        const start = this.dateDraftStart.value() + (this.timed ? "T" + this.startTime.value() : "");
+        const end = this.follow ? "now" : this.dateDraftEnd.value() + (this.timed ? "T" + this.endTime.value() : "");
+        if (!this.setPeriod("custom", cx, { start, end })) {
+          this.rangeError = "Check dates and HH:mm times (up to 366 days).";
+          cx.notify();
+        }
+      }, t, true)));
+    return menu;
+  }
+
+  renderAgentDropdown(t) {
+    const open = this.agentOpen;
+    const picked = this.agentFilters ?? [];
+    const meta = agentIcons.APP_META ?? {};
+    const labelOf = app => meta[app]?.name ?? AGENT_TYPES.find(a => a.app === app)?.name ?? app;
+    const label = picked.length === 0 ? "All agents"
+      : picked.length === 1 ? labelOf(picked[0])
+      : `${picked.length} agents`;
+    return h_flex().id("msg-agent-trigger").flex_1().min_w(0).h(28).px(9).gap(6).rounded(6).items_center()
+      .bg(open ? t.hover : t.chrome).border_1().border_color(t.border).cursor_pointer()
+      .accessibility_label("Agents: " + label).tooltip(picked.map(labelOf).join(", ") || label)
+      .hover(s => s.bg(t.hover))
+      .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+      .on_click((_e, cx) => {
+        cx?.stop_propagation?.();
+        this.agentOpen = !this.agentOpen;
+        if (this.agentOpen) this.agentMenuScroll = newScrollHandle();
+        this.dateOpen = this.partyOpen = false;
+        cx?.notify?.();
+      })
+      .children(picked.slice(0, 2).map(app => div().flex_none().child(glyph(app, 14, t))))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(picked.length ? t.accent : t.foreground).child(label))
+      .child(div().text_size(10).text_color(t.muted).child(open ? "▴" : "▾"));
+  }
+
+  renderAgentMenu(t) {
+    const picked = this.agentFilters ?? [];
+    const options = this.agentOptions();
+    const menu = v_flex().id("msg-agent-menu").flex_none().gap(3).w_full()
+      .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.());
+    menu.child(h_flex().id("msg-agent-all").flex_none().h(26).px(7).rounded(5).gap(6).items_center()
+      .bg(picked.length === 0 ? t.accent + "18" : t.chrome).cursor_pointer().hover(s => s.bg(t.hover))
+      .accessibility_label("All agents")
+      .on_click((_e, cx) => { cx?.stop_propagation?.(); this.setAgents([], cx, true); })
+      .child(div().w(12).flex_none().text_size(11).text_color(t.accent).child(picked.length === 0 ? "✓" : ""))
+      .child(div().text_size(12).text_color(picked.length === 0 ? t.foreground : t.muted).child("All agents")));
+    const list = v_flex().id("msg-agent-list").flex_none().gap(1)
+      .h(Math.min(168, Math.max(1, options.length) * 27)).overflow_y_scrollbar().track_scroll(this.agentMenuScroll);
+    for (const a of options) {
+      const on = picked.includes(a.app);
+      list.child(h_flex().id("msg-agent-option-" + a.app).flex_none().h(26).px(7).rounded(5).gap(6).items_center()
+        .bg(on ? t.accent + "18" : t.chrome).cursor_pointer().hover(s => s.bg(t.hover))
+        .accessibility_label(a.name)
+        .on_click((_e, cx) => { cx?.stop_propagation?.(); this.toggleAgent(a.app, cx); })
+        .child(div().w(12).flex_none().text_size(11).text_color(t.accent).child(on ? "✓" : ""))
+        .child(glyph(a.glyphApp, 15, t))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).child(a.name))
+        .child(div().flex_none().text_size(10).text_color(t.muted).child(a.app)));
+    }
+    menu.child(list);
+    menu.child(h_flex().flex_none().gap(4).pt(2).mt(2).border_t(1).border_color(t.border)
+      .child(button("agent-clear", "Clear", cx => this.setAgents([], cx, true), t))
+      .child(button("agent-close", "Done", cx => { this.agentOpen = false; cx?.notify?.(); }, t)));
+    return menu;
+  }
+
+  renderPartyDropdown(t) {
+    const open = this.partyOpen;
+    const raw = this.partyFilter ? String(this.partyFilter) : "ID";
+    const label = raw.length > 14 ? raw.slice(0, 11) + "…" : raw;
+    const ic = this.partyFilter ? agentIcon(this._renderMap?.get(this.partyFilter) ?? null, 13, t) : null;
+    return h_flex().id("msg-party-trigger").flex_none().h(28).px(9).gap(5).rounded(6).items_center()
+      .bg(open ? t.hover : t.chrome).border_1().border_color(t.border).cursor_pointer()
+      .accessibility_label(this.partyFilter ? "ID: " + this.partyFilter : "Filter by ID")
+      .tooltip(this.partyFilter || "Filter by sender or recipient ID")
+      .hover(s => s.bg(t.hover))
+      .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.())
+      .on_click((_e, cx) => {
+        cx?.stop_propagation?.();
+        this.partyOpen = !this.partyOpen;
+        this.partyLimit = 40;
+        if (this.partyOpen) this.partyScroll = newScrollHandle();
+        this.dateOpen = this.agentOpen = false;
+        cx?.notify?.();
+      })
+      .when(Boolean(ic), el => el.child(ic))
+      .child(div().text_size(12).text_color(this.partyFilter ? t.accent : t.foreground).child(label))
+      .child(div().text_size(10).text_color(t.muted).child(open ? "▴" : "▾"));
+  }
+
+  renderPartyMenu(t) {
+    const allParties = this._appMap?.parties ?? [];
+    const parties = allParties.slice(0, this.partyLimit);
+    const menu = v_flex().id("msg-party-menu").flex_none().gap(3).w_full()
+      .on_mouse_down("left", (_e, cx) => cx?.stop_propagation?.());
+    menu.child(h_flex().id("msg-party-all").flex_none().h(26).px(7).rounded(5).gap(6).items_center()
+      .bg(!this.partyFilter ? t.accent + "18" : t.chrome).cursor_pointer().hover(s => s.bg(t.hover))
+      .accessibility_label("All IDs")
+      .on_click((_e, cx) => {
+        cx?.stop_propagation?.();
+        this.partyFilter = null;
+        this.partyOpen = false;
+        this.limit = 40;
+        cx?.notify?.();
+      })
+      .child(div().w(12).flex_none().text_size(11).text_color(t.accent).child(!this.partyFilter ? "✓" : ""))
+      .child(div().text_size(12).text_color(!this.partyFilter ? t.foreground : t.muted).child("All IDs")));
+    const list = v_flex().id("msg-party-list").flex_none().gap(1)
+      .h(Math.min(180, Math.max(1, parties.length) * 26))
+      .overflow_y_scrollbar().track_scroll(this.partyScroll);
+    for (const id of parties) {
+      const selected = this.partyFilter === id;
+      const ic = agentIcon(this._renderMap?.get(id) ?? null, 13, t);
+      list.child(h_flex().id("msg-party-" + id).flex_none().h(25).px(7).rounded(5).gap(6).items_center()
+        .bg(selected ? t.accent + "18" : t.chrome)
+        .accessibility_label(id).tooltip(id)
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
-          cx.stop_propagation();
-          this.agentFilter = active ? null : a.app;
-          this.partyFilter = null; this.partyOpen = false;
+          cx?.stop_propagation?.();
+          this.partyFilter = selected ? null : id;
+          this.agentFilters = [];
+          this.partyOpen = false;
           this.limit = 40;
-          cx.notify();
+          cx?.notify?.();
         })
-        .child(glyph(a.glyphApp, 15, t))
-        .when(active, el => el.child(div().text_size(11).child(a.label))));
-
+        .child(div().w(12).flex_none().text_size(11).text_color(t.accent).child(selected ? "✓" : ""))
+        .when(Boolean(ic), el => el.child(ic))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(selected ? t.accent : t.foreground).child(id)));
     }
-    const label = this.partyFilter ? String(this.partyFilter) : "ID";
-    row.child(button("party", label.length > 15 ? label.slice(0, 12) + "…" : label + " ▾", cx => {
-      this.partyOpen = !this.partyOpen; this.partyLimit = 40; cx.notify();
-    }, t, Boolean(this.partyFilter || this.partyOpen), false,
-      this.partyFilter ? (this._renderMap.get(this.partyFilter) ?? null) : undefined)
-      .tooltip(this.partyFilter || "Filter by sender or recipient ID"));
-    return row;
+    if (!parties.length) {
+      list.child(div().flex_none().h(25).px(7).items_center().text_size(11).text_color(t.dim).child("No participants yet"));
+    }
+    menu.child(list);
+    menu.child(h_flex().flex_none().gap(4).pt(2).mt(2).border_t(1).border_color(t.border)
+      .when(allParties.length > this.partyLimit, el => el.child(button("more-parties", "More IDs", cx => {
+        this.partyLimit += 40;
+        cx.notify();
+      }, t)))
+      .child(button("party-clear", "Clear", cx => {
+        this.partyFilter = null;
+        this.partyOpen = false;
+        this.limit = 40;
+        cx.notify();
+      }, t))
+      .child(button("party-close", "Done", cx => { this.partyOpen = false; cx?.notify?.(); }, t)));
+    return menu;
+  }
+
+  // Usage-style filter row: time range dropdown, multi-select agents dropdown, exact ID dropdown.
+  renderFilterRow(t) {
+    return h_flex().id("msg-range-row").flex_none().gap(6).items_center().flex_wrap()
+      .child(this.renderDateDropdown(t))
+      .child(this.renderAgentDropdown(t))
+      .child(this.renderPartyDropdown(t));
   }
 
   timeline(liveTerms = typeof terminals === "function" ? terminals() : []) {
@@ -617,7 +977,12 @@ export class Messages {
     const markersRev = this._markersRev ?? 0;
     const q = this.search.value().trim().toLowerCase();
     const filter = this.filter;
-    const agentFilter = this.agentFilter ?? null;
+    const agentFilters = Array.isArray(this.agentFilters) ? this.agentFilters : [];
+    const agentSig = [...agentFilters].sort().join(",");
+    const period = this.period || "all";
+    const customStart = this.customStart || "";
+    const customEnd = this.customEnd || "";
+    const bounds = timeBoundsFor(period, customStart, customEnd);
     const appMap = this.refreshAppMap(liveTerms);
     const appsSig = this._appMap;
     const partyFilter = this.partyFilter ?? null;
@@ -634,7 +999,12 @@ export class Messages {
       c.markersRev === markersRev &&
       c.q === q &&
       c.filter === filter &&
-      c.agentFilter === agentFilter &&
+      c.agentSig === agentSig &&
+      c.period === period &&
+      c.customStart === customStart &&
+      c.customEnd === customEnd &&
+      c.startMs === bounds.startMs &&
+      c.endMs === bounds.endMs &&
       c.partyFilter === partyFilter && c.appsSig === appsSig
     ) {
       return c.items;
@@ -661,15 +1031,22 @@ export class Messages {
       if (filter === "Reviews" && !isRev) return false;
       const type = requests.has(m.kind) ? "Requests" : "Messages";
       if ((filter === "Requests" || filter === "Messages") && type !== filter) return false;
+      if (bounds.startMs !== null || bounds.endMs !== null) {
+        if (!Number.isFinite(m.time)) return false;
+        if (bounds.startMs !== null && m.time < bounds.startMs) return false;
+        if (bounds.endMs !== null && m.time > bounds.endMs) return false;
+      }
       // Agent type filter matches either side of a message and its owning spawn template.
       if (partyFilter && m.sender !== partyFilter && m.recipient !== partyFilter) return false;
-      if (!this.recordMatchesAgent(m, appMap, agentFilter)) return false;
+      if (!this.recordMatchesAgent(m, appMap, agentFilters)) return false;
       return !q || [m.sender, m.recipient, m.senderLabel, m.recipientLabel, m.command, m.name, m.space, m.session, m.source, m.text]
         .some(s => typeof s === "string" && s.toLowerCase().includes(q));
     }).sort((a, b) => (b.time || 0) - (a.time || 0));
     this._timelineVersion = (this._timelineVersion ?? 0) + 1;
     this._timelineCache = {
-      a2a, a2aRev, journal, journalRev, files, filesRev, markers, markersRev, q, filter, agentFilter, partyFilter, appsSig,
+      a2a, a2aRev, journal, journalRev, files, filesRev, markers, markersRev, q, filter,
+      agentSig, period, customStart, customEnd, startMs: bounds.startMs, endMs: bounds.endMs,
+      partyFilter, appsSig,
       items,
       version: this._timelineVersion,
     };
@@ -843,7 +1220,7 @@ export class Messages {
     const target = this.target;
     const liveTerms = terminals();
     const matches = this.timeline(liveTerms);
-    this._renderMap = this._appMap?.map ?? this.refreshAppMap(terminals());
+    this._renderMap = this._appMap?.map ?? this.refreshAppMap(liveTerms, live);
     let threads = [];
     if (this.mode === "Threads") {
       const termSig = liveTerms.map(lt => `${lt.address || ""}:${lt.name || ""}:${lt.parent || ""}`).join("|");
@@ -858,64 +1235,23 @@ export class Messages {
     }
     const row = () => h_flex().flex_none().gap(5).items_center();
     const box = v_flex().size_full().min_h(0).bg(t.background).text_size(13).text_color(t.foreground).p(10).gap(8);
-    // Top of the panel: scan controls, then the agent-type icon filter row (both directions).
+    // Top of the panel: scan/clear/refresh controls, then Usage-style time/agent/ID filter row.
     box.child(row().child(div().flex_1().min_w(0).truncate().font_semibold()
         .child(`Messages · ${this.mode === "Threads" ? threads.length + (threads.length === 1 ? " thread" : " threads") : matches.length}`))
       .child(button("scan", this.scanning ? "…" : "Scan", cx => this.scanNow(cx), t, false, this.scanning).tooltip("Scan live terminals for hc send/run and <hc> reports"))
-      .child(button("sources", this.showSources ? "Less" : "More", cx => {
-        this.showSources = !this.showSources; this.picking = this.reading = false; cx.notify();
-      }, t, this.showSources).tooltip("Source options and Codex thread tree"))
+      .child(button("clear-a2a", "Clear", cx => {
+        cx.spawn(async ctx => {
+          await clearA2ALog();
+          this.a2a = [];
+          this.a2aRev = shared(A2A_REV_KEY) ?? 0;
+          this.info = "Cleared saved A2A log.";
+          ctx.notify();
+        });
+      }, t).tooltip("Clear saved A2A log"))
       .child(button("refresh", "↻", cx => { this.refresh(cx); this.syncA2A(cx); }, t, false, this.busy).tooltip("Refresh history")));
-    box.child(this.agentFilterRow(t));
-    if (this.partyOpen) {
-      const picker = v_flex().id("msg-party-list").max_h(126).overflow_y_scrollbar().gap(3);
-      for (const id of this._appMap.parties.slice(0, this.partyLimit)) {
-        picker.child(button("party-" + id, id, cx => {
-          this.partyFilter = this.partyFilter === id ? null : id;
-          this.agentFilter = null;
-          this.partyOpen = false;
-          this.limit = 40;
-          cx.notify();
-        }, t, this.partyFilter === id, false, this._renderMap.get(id) ?? null));
-      }
-      if (this._appMap.parties.length > this.partyLimit) {
-        picker.child(button("more-parties", "More IDs", cx => { this.partyLimit += 40; cx.notify(); }, t));
-      }
-      if (!this._appMap.parties.length) picker.child(line(t, "No participants yet"));
-      box.child(picker);
-    }
-    // Keep imports visible next to the matching filter icons; secondary
-    // controls stay folded so the history remains the largest part of the view.
-    box.child(row().flex_wrap().pb(6).border_b(1).border_color(t.border)
-      .child(div().text_size(11).text_color(t.muted).child("Sources"))
-      .children(["claude", "codex"].map(type =>
-        button(type, (type === "claude" ? "Claude" : "Codex") + (this.sources[type].length ? " · " + this.sources[type].length : " +"),
-          cx => this.chooseFiles(type, cx), t, this.sources[type].length > 0, false, type)
-          .tooltip("Add local " + type + " session files")))
-      .child(button("markers", "Herdr", cx => {
-        this.reading = !this.reading; this.picking = false; cx.notify();
-      }, t, this.reading)));
-    if (this.showSources) {
-      box.child(row().flex_wrap()
-          .child(button("clear-a2a", "Clear A2A", cx => {
-            cx.spawn(async ctx => {
-              await clearA2ALog();
-              this.a2a = [];
-              this.a2aRev = shared(A2A_REV_KEY) ?? 0;
-              this.info = "Cleared stored A2A log.";
-              ctx.notify();
-            });
-          }, t).tooltip("Clear persisted A2A log")))
-        .child(row()
-          .child(button("reset", "Clear", cx => {
-            this.sources = { codex: [], claude: [], root: "" };
-            this.agentFilter = this.partyFilter = null; this.partyOpen = false;
-            this.markers.clear(); this._markersRev = (this._markersRev ?? 0) + 1;
-            this.info = ""; this.reading = false;
-            this.thread.set_value(""); this.reload(cx);
-          }, t).tooltip("Remove selected sources from this view"))
-          .child(field("root", this.thread, t))
-          .child(button("tree", "Load tree", cx => this.loadTree(cx), t)));
+    box.child(this.renderFilterRow(t));
+    if (this.period === "custom") {
+      box.child(div().truncate().tooltip(this.rangeLabel()).text_size(10).text_color(t.muted).child(this.rangeLabel()));
     }
     box.child(row().child(field("search", this.search, t)))
       .child(row().flex_wrap()
@@ -935,10 +1271,28 @@ export class Messages {
       list.children(matches.slice(0, this.limit).map((m, i) => this.card(m, i, t)));
       if (matches.length > this.limit) list.child(button("older", "Show older", cx => { this.limit += 40; cx.notify(); }, t));
     }
-    box.child(list);
+    const body = v_flex().relative().flex_1().min_h(0).child(list);
+    if (this.dateOpen || this.agentOpen || this.partyOpen) {
+      const menu = this.dateOpen ? this.renderDateMenu(t)
+        : this.agentOpen ? this.renderAgentMenu(t)
+        : this.renderPartyMenu(t);
+      body.child(v_flex().absolute().inset_0()
+        .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+        .child(div().id("msg-dismiss").absolute().inset_0().on_mouse_down("left", (_e, cx) => {
+          cx.stop_propagation();
+          this.dateOpen = this.agentOpen = this.partyOpen = false;
+          cx.notify();
+        }))
+        .child(v_flex().id("msg-popover").min_h(0).max_h(this.dateOpen ? 366 : 264)
+          .overflow_y_scrollbar().p(8).rounded(8).gap(4).border_1().border_color(t.border).bg(t.popover || t.chrome)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).child(menu)));
+    }
+    box.child(body);
     if (this.note) box.child(line(t, this.note));
     const to = row().child(button("to", this.picking ? "To ▴" : "To ▾", cx => {
-      this.picking = !this.picking; this.reading = false; cx.notify();
+      this.picking = !this.picking;
+      if (this.picking) this.agentsScroll = newScrollHandle();
+      cx.notify();
     }, t, true, this.sending));
     if (target) {
       const targetApp = target.app ?? this._renderMap?.get(target.live.address) ?? terminalApp(target.live);
@@ -955,8 +1309,10 @@ export class Messages {
     } else to.child(line(t, "Choose a recipient"));
     let picker = null;
     if (this.picking || this.reading) {
-      picker = v_flex().id("msg-agents").w_full().max_h(168).overflow_y_scrollbar().p(4).gap(2)
-        .rounded(6).border_1().border_color(t.border).bg(t.chrome ?? t.background);
+      picker = v_flex().id("msg-agents").flex_none().w_full()
+        .h(Math.min(168, Math.max(1, live.length) * 28))
+        .overflow_y_scrollbar().track_scroll(this.agentsScroll).p(4).gap(2)
+        .rounded(6).border_1().border_color(t.border).bg(t.popover || t.chrome || t.background);
       if (this.reading) picker.child(div().px(6).py(3).child(line(t, "Read markers from one attached view · last 1,024 rows")));
       for (const a of live) {
         const aApp = this._renderMap?.get(a.address) ?? terminalApp(a) ?? null;

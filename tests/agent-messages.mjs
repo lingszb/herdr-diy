@@ -3,10 +3,14 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 // Run the actual view's data layer without loading the native GPUI renderer.
-const source = readFileSync(new URL("../mods/better-sidebar/views/messages.js", import.meta.url), "utf8")
+const strip = (rel) => readFileSync(new URL(rel, import.meta.url), "utf8")
   .replace(/^import .*;\r?$/gm, "").replaceAll("export ", "");
-const { terminalMarkers, mergeHistory, Messages } = new Function("agentIcons", source +
-  "\nreturn { terminalMarkers, mergeHistory, Messages };")({ APP_META: {} });
+const a2a = new Function(strip("../mods/better-sidebar/views/a2a.js") +
+  "\nreturn { inferAgentApp, detectTerminalApp };" )();
+const { terminalMarkers, mergeHistory, Messages } = new Function(
+  "agentIcons", "inferAgentApp", "detectTerminalApp",
+  strip("../mods/better-sidebar/views/messages.js") + "\nreturn { terminalMarkers, mergeHistory, Messages };",
+)({ APP_META: {} }, a2a.inferAgentApp, a2a.detectTerminalApp);
 
 test("history keeps requests separate and deduplicates overlapping files by event ID", () => {
   const panel = new Messages();
@@ -42,20 +46,9 @@ test("terminal snapshots join wrapped markers across pages, never turn arbitrary
   assert.deepEqual(terminalMarkers("t9", () => null), []);
 });
 
-test("Codex tree requires a single selected session or an explicit thread ID", () => {
+test("source import and Codex tree controls are no longer part of the panel", () => {
   const panel = new Messages();
-  const session = "12345678-1234-1234-1234-123456789abc";
-  panel.sources = { codex: ["session.jsonl"] };
-  panel.files = { a: { cursor: { session } } };
-  let value = "";
-  panel.thread = { value: () => value, set_value: s => value = s };
-  let reloads = 0;
-  panel.reload = () => reloads++;
-  panel.loadTree({ notify() {} });
-  assert.equal(panel.sources.root, session);
-  assert.equal(reloads, 1);
-  value = "wrong";
-  panel.loadTree({ notify() {} });
-  assert.equal(reloads, 1);
-  assert.match(panel.issue, /thread ID/);
+  for (const method of ["loadTree", "chooseFiles", "readTerminal", "reload"]) {
+    assert.equal(panel[method], undefined, method + " removed");
+  }
 });

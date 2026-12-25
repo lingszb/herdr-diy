@@ -45,7 +45,7 @@ function loadA2A(overrides = {}) {
   vm.createContext(context);
   vm.runInContext(
     source +
-      "\nglobalThis.api = { parseHcCommands, parseHcMarkers, collectSpawnRecords, extractFileRefs, resolveFilePath, detectReview, buildThreads, scanLiveA2A, mergeA2ARecords, loadA2ALog, scanAndPersistA2A, clearA2ALog, splitShellSegments };",
+      "\nglobalThis.api = { parseHcCommands, parseHcMarkers, collectSpawnRecords, enrichRecord, extractFileRefs, resolveFilePath, detectReview, buildThreads, scanLiveA2A, mergeA2ARecords, loadA2ALog, scanAndPersistA2A, clearA2ALog, splitShellSegments, inferAgentApp, detectTerminalApp };",
     context,
   );
   return { api: context.api, store, context };
@@ -111,6 +111,64 @@ test("captures authoritative spawn metadata from terminals() even without attach
   assert.equal(res.records[0].time, 1797908905793);
   assert.match(res.records[0].text, /a2a\.js/);
   assert.equal(res.records[0].isReview, false);
+  assert.equal(res.records[0].recipientApp, "claude-code");
+  assert.equal(res.records[0].senderApp, null);
+});
+
+test("persists senderApp/recipientApp from parent foreground/report metadata and never from child templates", () => {
+  const live = [
+    {
+      address: "t94", state: "live", cwd: "D:\\repo", argv: ["pwsh.exe"],
+      foreground: { name: "codex.exe", argv: ["C:\\Tools\\codex.exe"] },
+    },
+    {
+      address: "t96", parent: "t94", name: "rev", state: "live", cwd: "D:\\repo",
+      created_ms: 100, argv: ["pwsh.exe"], foreground: { argv: ["C:\\bin\\claude.exe"] },
+    },
+  ];
+  const spawns = api.collectSpawnRecords(live, 2000);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].senderApp, "codex");
+  assert.equal(spawns[0].recipientApp, "claude-code");
+
+  // Parent under a plain shell: the child's template must never identify the parent.
+  const shellParent = [
+    { address: "t94", state: "live", cwd: "D:\\repo", foreground: { name: "pwsh.exe", argv: ["pwsh.exe"] } },
+    {
+      address: "t96", parent: "t94", name: "rev", state: "live", cwd: "D:\\repo",
+      created_ms: 100, argv: ["pwsh.exe"], template: "codex",
+    },
+  ];
+  const [spawn] = api.collectSpawnRecords(shellParent, 2000);
+  assert.equal(spawn.senderApp, null);
+  assert.equal(spawn.recipientApp, "codex");
+
+  // report.app on the parent terminal is used for messages between live terminals.
+  const reportLive = [
+    { address: "t94", state: "live", report: { app: "agy" } },
+    { address: "t96", state: "live", program: { key: "claude" } },
+  ];
+  const msg = api.enrichRecord(
+    { source: "a2a", kind: "hc_send", sender: "t94", recipient: "t96", text: "hi" },
+    reportLive, 2000,
+  );
+  assert.equal(msg.senderApp, "agy");
+  assert.equal(msg.recipientApp, "claude-code");
+});
+
+test("mergeA2ARecords merges senderApp/recipientApp and flags changed when filling empty values", () => {
+  const base = { id: "x", sender: "t1", recipient: "t2", text: "ok", time: 1, files: [], isReview: false, verdict: null, comments: [] };
+  const filled = api.mergeA2ARecords([base], [{ ...base, senderApp: "codex", recipientApp: "claude-code" }]);
+  assert.equal(filled.changed, true);
+  assert.equal(filled.records[0].senderApp, "codex");
+  assert.equal(filled.records[0].recipientApp, "claude-code");
+
+  const kept = api.mergeA2ARecords(filled.records, [{ ...base, senderApp: "codex", recipientApp: "claude-code" }]);
+  assert.equal(kept.changed, false);
+  assert.equal(kept.records[0].senderApp, "codex");
+  const keptEmpty = api.mergeA2ARecords(filled.records, [{ ...base, senderApp: null, recipientApp: null }]);
+  assert.equal(keptEmpty.changed, false);
+  assert.equal(keptEmpty.records[0].recipientApp, "claude-code");
 });
 
 test("parses multi-line <hc> markers and dedupes matching hc_send + hc_marker", () => {
@@ -308,4 +366,159 @@ test("mergeA2ARecords fast-paths when incoming is empty", () => {
   const filtered = api.mergeA2ARecords(existing, [], new Set(["a"]));
   assert.equal(filtered.records.length, 1);
   assert.equal(filtered.records[0].id, "b");
+});
+
+test("infers all 19 agent apps from names, aliases, display names, paths and terminal metadata", () => {
+  const cases = [
+    ["claude", "claude-code"],
+    ["Claude Code", "claude-code"],
+    ["claude-code", "claude-code"],
+    ["C:\\Program Files\\Claude\\claude.exe", "claude-code"],
+    ["claude-desktop", "claude-desktop"],
+    ["Claude Desktop", "claude-desktop"],
+    ["codex", "codex"],
+    ["codex-cli", "codex"],
+    ["C:\\Tools\\codex.exe", "codex"],
+    ["gemini", "gemini"],
+    ["gemini-cli", "gemini"],
+    ["Gemini CLI", "gemini"],
+    ["grokbuild", "grokbuild"],
+    ["grok-build", "grokbuild"],
+    ["Grok Build", "grokbuild"],
+    ["grokbuild.exe", "grokbuild"],
+    ["opencode", "opencode"],
+    ["OpenCode", "opencode"],
+    ["openclaw", "openclaw"],
+    ["OpenClaw", "openclaw"],
+    ["hermes", "hermes"],
+    ["Hermes", "hermes"],
+    ["pi", "pi"],
+    ["Pi", "pi"],
+    ["mcode", "mcode"],
+    ["minimax-code", "mcode"],
+    ["MiniMax Code", "mcode"],
+    ["kimi", "kimi"],
+    ["kimi-code", "kimi"],
+    ["Kimi Code", "kimi"],
+    ["dsh", "dsh"],
+    ["deepseek-harness", "dsh"],
+    ["DeepSeek Harness", "dsh"],
+    ["qoder", "qoder"],
+    ["qoder-cli", "qoder"],
+    ["Qoder CLI", "qoder"],
+    ["agy", "agy"],
+    ["antigravity", "agy"],
+    ["omp", "omp"],
+    ["oh-my-pi", "omp"],
+    ["Oh My Pi", "omp"],
+    ["copilot", "copilot"],
+    ["copilot-cli", "copilot"],
+    ["github-copilot", "copilot"],
+    ["GitHub Copilot CLI", "copilot"],
+    ["workbuddy", "workbuddy"],
+    ["WorkBuddy", "workbuddy"],
+    ["codebuddy", "codebuddy"],
+    ["codebuddy-cli", "codebuddy"],
+    ["CodeBuddy CLI", "codebuddy"],
+    ["zcode", "zcode"],
+    ["ZCode", "zcode"],
+    ['"C:\\Tools\\kimi.exe"', "kimi"],
+  ];
+  for (const [raw, expected] of cases) {
+    assert.equal(api.inferAgentApp(raw), expected, `inferAgentApp(${raw})`);
+  }
+  assert.equal(api.inferAgentApp("pwsh.exe"), null);
+  assert.equal(api.inferAgentApp("echo"), null);
+  assert.equal(api.inferAgentApp(undefined), null);
+
+  // detectTerminalApp across terminal metadata shapes, including .exe aliases and shells.
+  assert.equal(api.detectTerminalApp({ foreground: { name: "grokbuild.exe", argv: ["C:\\bin\\grokbuild.exe"] } }), "grokbuild");
+  assert.equal(api.detectTerminalApp({ foreground: { name: "kimi-code.exe" } }), "kimi");
+  assert.equal(api.detectTerminalApp({ report: { app: "qoder" } }), "qoder");
+  assert.equal(api.detectTerminalApp({ report: { program: "deepseek-harness" } }), "dsh");
+  assert.equal(api.detectTerminalApp({ foreground: { command: "C:\\Tools\\omp.exe" } }), "omp");
+  assert.equal(api.detectTerminalApp({ foreground: { command: "codebuddy-cli" } }), "codebuddy");
+  assert.equal(api.detectTerminalApp({ foreground: { command: "claude --resume" } }), null);
+  assert.equal(api.detectTerminalApp({ argv: ["pwsh.exe"], foreground: { name: "powershell.exe" } }), null);
+});
+
+test("parses hc.exe, quoted paths, --json global flag, --template, and subcommand -p invocations", () => {
+  const live = [
+    { address: "t3", name: "lead", state: "live" },
+    { address: "t7", name: "review", state: "live" },
+    { address: "t8z", name: "parent-worker", state: "live" },
+  ];
+  const lines = [
+    'hc.exe run --bg --name a1 claude "exe spawn"',
+    '& "C:\\Tools\\hc.exe" --json run --bg --name b1 codex "quoted spawn"',
+    'hc --json run --bg --name c1 gemini "json spawn"',
+    'hc --json send t7 "json send"',
+    'hc run --bg --template gemini --name g1 "template task"',
+    'hc run --bg --name rev claude -p "review a.js"',
+    'hc run --bg --name cx codex -p profile "fix bug"',
+    'hc run -p t8z codex "fix bug"',
+    'echo "hc run --bg --name fake claude nope"',
+    '# note hc send t7 "commented out"',
+  ];
+  const parsed = api.parseHcCommands(lines, "t3", live);
+  assert.equal(parsed.length, 8);
+  assert.deepEqual(JSON.parse(JSON.stringify(parsed.slice(0, 3).map((r) => [r.kind, r.recipientLabel, r.template, r.text]))), [
+    ["hc_spawn", "a1", "claude", "exe spawn"],
+    ["hc_spawn", "b1", "codex", "quoted spawn"],
+    ["hc_spawn", "c1", "gemini", "json spawn"],
+  ]);
+  assert.equal(parsed[3].kind, "hc_send");
+  assert.equal(parsed[3].recipient, "t7");
+  assert.equal(parsed[3].text, "json send");
+  assert.equal(parsed[4].template, "gemini");
+  assert.equal(parsed[4].recipientLabel, "g1");
+  assert.equal(parsed[4].text, "template task");
+  assert.equal(parsed[5].template, "claude");
+  assert.equal(parsed[5].recipientLabel, "rev");
+  assert.match(parsed[5].text, /review a\.js/);
+  assert.equal(parsed[6].template, "codex");
+  assert.match(parsed[6].text, /-p profile fix bug/);
+  assert.equal(parsed[7].sender, "t8z");
+  assert.equal(parsed[7].template, "codex");
+  assert.equal(parsed[7].text, "fix bug");
+});
+
+test("enrichRecord matches machine-prefixed and bare terminal IDs uniquely and never uses child templates for parents", () => {
+  const live = [
+    { address: "local/t8z", name: "worker", state: "live", report: { app: "kimi" } },
+    { address: "t0", name: "lead", state: "live", report: { app: "codex" } },
+    { address: "a/t5", name: "dup-a", state: "live", report: { app: "hermes" } },
+    { address: "b/t5", name: "dup-b", state: "live", report: { app: "pi" } },
+  ];
+  // Bare record address resolves to the prefixed live terminal.
+  const bareRecipient = api.enrichRecord(
+    { source: "a2a", kind: "hc_send", sender: "t0", recipient: "t8z", text: "hi" },
+    live, 2000,
+  );
+  assert.equal(bareRecipient.senderApp, "codex");
+  assert.equal(bareRecipient.recipientApp, "kimi");
+  assert.equal(bareRecipient.recipientLabel, "worker");
+  // Prefixed record address resolves to the bare live terminal.
+  const prefixedSender = api.enrichRecord(
+    { source: "a2a", kind: "hc_send", sender: "local/t8z", recipient: "t0", text: "reply" },
+    live, 2000,
+  );
+  assert.equal(prefixedSender.senderApp, "kimi");
+  assert.equal(prefixedSender.senderLabel, "worker");
+  assert.equal(prefixedSender.recipientApp, "codex");
+  // Ambiguous bare ID is not guessed.
+  const ambiguous = api.enrichRecord(
+    { source: "a2a", kind: "hc_send", sender: "t0", recipient: "t5", text: "?" },
+    live, 2000,
+  );
+  assert.equal(ambiguous.recipientApp, null);
+  assert.equal(ambiguous.recipientLabel, null);
+  // Parent under a shell is never identified from the child's spawn template.
+  const shellParent = [
+    { address: "t0", state: "live", foreground: { name: "pwsh.exe", argv: ["pwsh.exe"] } },
+    { address: "local/t9", parent: "t0", name: "child", state: "live", template: "kimi" },
+  ];
+  const [spawn] = api.collectSpawnRecords(shellParent, 2000);
+  assert.equal(spawn.senderApp, null);
+  assert.equal(spawn.recipientApp, "kimi");
 });
