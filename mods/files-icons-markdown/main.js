@@ -3,13 +3,19 @@ import { repoStatus } from "./repo-status.js";
 // Local changes: isolated asset paths, inline Markdown only, guarded reads; see NOTICE.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking, props, openOverlay, closeOverlay, notify } from "herdr";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking, props, openOverlay, closeOverlay, notify, appHome, run, shared, setShared } from "herdr";
 
 import ICONS from "./icons.js";
 
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 // Markdown files render formatted in the preview instead of as source.
 const MARKDOWN = /\.(md|mdx|markdown)$/i;
+// Formats routed directly to cria-file-preview when installed (falls back inline if removed).
+const RICH_PREVIEW = /\.(pdf|csv|tsv|json|png|jpe?g|gif|webp|svg|bmp|tiff?|heic|mmd|mermaid|sqlite3?|db3?|s3db|duckdb)$/i;
+const CRIA_OPEN = "cria-file-preview.open", CRIA_MOVED = "cria-file-preview.moved";
+const isRichPreview = (path) => Boolean(path && RICH_PREVIEW.test(path));
+const stripVerbatim = (path) => path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+const previewKey = (file, on) => `${on ?? ""}:${file}`;
 const prose = (text) => text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
 // Windows watchFolder returns extended paths (\\?\C:\... or \\?\UNC\server\...).
 function watchPath(path, on) {
@@ -153,8 +159,10 @@ export default class Files extends View {
     this.lastCwdByTab = new Map();
     this.lastCwdBySpace = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
+    this.hasPreviewMod = false;
     this.treeFocus = cx.focus_handle();
     if (checking()) return;
+    this.checkPreviewMod(cx);
     this.refresh(cx);
     cx.timer.every(10000, cx => {
       // A live watcher refreshes local directories as they change. Poll remote
@@ -162,6 +170,60 @@ export default class Files extends View {
       if (this.key() !== this.context?.key || !this.watched || Date.now() - this.lastFullRefresh >= 60000) this.refresh(cx);
       else if (this.dirtyAfter) this.refresh(cx, this.dirtyAfter);
     });
+  }
+
+  checkPreviewMod(cx) {
+    cx.spawn(async cx => {
+      try {
+        const home = appHome().replace(/\\/g, "/");
+        const exists = await readTextFile(`${home}/mods/cria-file-preview/main.js`);
+        this.hasPreviewMod = exists !== null;
+      } catch {
+        this.hasPreviewMod = false;
+      }
+      cx.notify();
+    });
+  }
+
+  openEntry(path, cx) {
+    if (this.hasPreviewMod && isRichPreview(path)) {
+      this.openInPreview(path, "tab", cx);
+      return;
+    }
+    this.show(path, cx);
+  }
+
+  openInPreview(path, mode = "tab", cx = null) {
+    const windows = !this.on ? window()?.platform === "windows" : /^(?:[a-z]:[\\/]|\\\\)/i.test(this.root);
+    const file = stripVerbatim(absolutePath(this.root, path, windows));
+    const on = this.on ?? null;
+    const id = previewKey(file, on);
+    const openMap = shared(CRIA_OPEN) ?? {};
+    const movedMap = shared(CRIA_MOVED) ?? {};
+    const alive = new Set(panes().map(p => p.pane));
+    const existing = openMap[id];
+    if (existing && alive.has(existing) && (movedMap[id] ?? file) === file) {
+      run("pane.focus", { pane: existing });
+      return;
+    }
+    const before = alive;
+    const props = { file, on };
+    if (mode === "split-right" || mode === "split-down") {
+      run("pane.split", { direction: mode === "split-down" ? "down" : "right", mod: "cria-file-preview", props });
+    } else {
+      run("tab.new", { name: path.split(/[\\/]/).pop(), mod: "cria-file-preview", props });
+    }
+    if (cx?.timer) {
+      cx.timer.after(250, () => {
+        const added = panes().find(p => p.mod === "cria-file-preview" && !before.has(p.pane));
+        if (added) {
+          setShared(CRIA_OPEN, { ...(shared(CRIA_OPEN) ?? {}), [id]: added.pane });
+          const nextMoved = { ...(shared(CRIA_MOVED) ?? {}) };
+          delete nextMoved[id];
+          setShared(CRIA_MOVED, nextMoved);
+        }
+      });
+    }
   }
 
   watch(root, cx) {
@@ -471,7 +533,7 @@ export default class Files extends View {
         break;
       case "enter":
         if (current?.entry.dir) this.toggle(current.path, cx);
-        else if (current) this.show(current.path, cx);
+        else if (current) this.openEntry(current.path, cx);
         break;
       default: return;
     }
@@ -505,15 +567,19 @@ export default class Files extends View {
             this.selected = path;
             this.treeFocus.focus();
             if (entry.dir) this.toggle(path, cx);
-            else this.show(path, cx);
+            else this.openEntry(path, cx);
             cx.notify();
           })
           .on_item_secondary_click((path, event) => {
             if (!this.current(context) || !entries.has(path)) return;
+            const entry = entries.get(path);
             const windows = !this.on ? window()?.platform === "windows" : /^(?:[a-z]:[\\/]|\\\\)/i.test(this.root);
+            const canPreview = Boolean(!entry.dir && this.hasPreviewMod);
+            const file = stripVerbatim(absolutePath(this.root, path, windows));
             openOverlay({ mod: "files-icons-markdown", kind: "popup", at: event.position,
-              width: 190, height: 72, props: { copyPath: {
+              width: 210, height: canPreview ? 140 : 72, props: { copyPath: {
                 absolute: absolutePath(this.root, path, windows), relative: path,
+                canPreview, previewFile: file, previewName: entry.name, on: this.on ?? null,
               } } });
           }))
         .child(Scrollbar.vertical("files-tree").viewport_from_layout().absolute().inset_0()));
@@ -529,25 +595,48 @@ export default class Files extends View {
     const popup = props();
     if (popup?.copyPath) {
       const t = theme();
-      const items = [["Copy Path", popup.copyPath.absolute], ["Copy Relative Path", popup.copyPath.relative]];
-      const copy = (index, cx) => {
-        cx.write_to_clipboard(items[index][1]);
+      const cp = popup.copyPath;
+      const items = [
+        { label: "Copy Path", action: (cx) => { cx.write_to_clipboard(cp.absolute); notify({ title: "Path copied", level: "success" }); } },
+        { label: "Copy Relative Path", action: (cx) => { cx.write_to_clipboard(cp.relative); notify({ title: "Relative path copied", level: "success" }); } },
+      ];
+      if (cp.canPreview) {
+        const launch = (mode) => {
+          const id = previewKey(cp.previewFile, cp.on);
+          const openMap = shared(CRIA_OPEN) ?? {}, movedMap = shared(CRIA_MOVED) ?? {};
+          const alive = new Set(panes().map(p => p.pane));
+          const existing = openMap[id];
+          if (existing && alive.has(existing) && (movedMap[id] ?? cp.previewFile) === cp.previewFile) {
+            run("pane.focus", { pane: existing });
+            return;
+          }
+          const payload = { file: cp.previewFile, on: cp.on };
+          if (mode === "split-right") run("pane.split", { direction: "right", mod: "cria-file-preview", props: payload });
+          else run("tab.new", { name: cp.previewName, mod: "cria-file-preview", props: payload });
+        };
+        items.push({ label: "Open in Preview Tab", action: () => launch("tab") });
+        items.push({ label: "Open in Preview Split", action: () => launch("split-right") });
+      }
+      const runItem = (index, cx) => {
         closeOverlay(popup.overlay);
-        notify({ title: index === 0 ? "Path copied" : "Relative path copied", level: "success" });
+        items[index].action(cx);
       };
       return v_flex().id("files-path-menu").track_focus(this.menuFocus).p(4).bg(t.popover).text_color(t.foreground)
         .on_key_down((event, cx) => {
-          if (event.key === "enter") copy(this.menuIndex, cx);
+          if (event.key === "enter") runItem(this.menuIndex, cx);
           else if (event.key === "escape") closeOverlay(popup.overlay);
-          else if (event.key === "up" || event.key === "down") {
-            this.menuIndex = 1 - this.menuIndex;
+          else if (event.key === "up") {
+            this.menuIndex = (this.menuIndex - 1 + items.length) % items.length;
+            cx.notify();
+          } else if (event.key === "down") {
+            this.menuIndex = (this.menuIndex + 1) % items.length;
             cx.notify();
           } else return;
           cx.stop_propagation();
         })
-        .children(items.map(([label], index) => div().id(label).p(6).cursor_pointer()
+        .children(items.map((item, index) => div().id(item.label).p(6).rounded(5).cursor_pointer()
           .when(index === this.menuIndex, row => row.bg(t.selected)).hover(s => s.bg(t.hover))
-          .on_click((_e, cx) => copy(index, cx)).child(label)));
+          .on_click((_e, cx) => runItem(index, cx)).child(item.label)));
     }
     if (checking()) return div();
     if (this.key() !== this.context?.key) {
@@ -571,6 +660,12 @@ export default class Files extends View {
             .hover(s => s.bg(t.hover))
             .on_click((_e, cx) => this.toggleSource(cx))
             .child(this.markdownSource ? "Preview" : "Source")))
+        .when(Boolean(this.file && this.hasPreviewMod), el => el.child(
+          div().id("files-open-preview").flex_none().cursor_pointer().px(6).py(2).rounded(5).border_1().border_color(t.border).text_size(11).text_color(t.muted)
+            .tooltip("Open in full preview tab (Mermaid, TOC, images, wrap)")
+            .hover(s => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.openInPreview(this.file, "tab", cx))
+            .child("↗")))
         .child(h_flex().flex_1().min_w(0).gap(6).justify_end().items_center().text_size(12).text_color(t.dim)
           .when(Boolean(this.file), el => el.child(image(icon(this.file, false, false, dark)).size(14).flex_none()))
           .child(div().min_w(0).truncate().child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))))

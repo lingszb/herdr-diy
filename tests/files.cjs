@@ -16,6 +16,10 @@ const context = vm.createContext({
   panes: () => [], focused: () => ({}), window: () => ({ platform: 'windows' }),
   settings: () => ({ dark: true, font_family: 'Consolas' }), theme: () => ({}),
   readTextFile: () => new Promise(resolve => reads.push(resolve)),
+  appHome: () => 'C:/herdr-app',
+  run: () => {},
+  shared: () => null,
+  setShared: () => {},
   EditorState: { new: options => ({ ...options, release() { this.released = true; } }) },
   exec: async (command, args) => {
     try { return { code: 0, stdout: execFileSync(command, args, { encoding: 'utf8', stdio: 'pipe' }) }; }
@@ -30,8 +34,8 @@ const icons = fs.readFileSync(path.join(mod, 'icons.js'), 'utf8').replace('expor
 vm.runInContext(icons, context);
 const scan = fs.readFileSync(path.join(mod, 'repo-status.js'), 'utf8').replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
 vm.runInContext(scan, context);
-vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, directory, watchPath, absolutePath, markdownTarget, WINDOWS_DIRECTORY };', context);
-const { Files, icon, prose, directory, watchPath, absolutePath, markdownTarget, WINDOWS_DIRECTORY } = context.api;
+vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, directory, watchPath, absolutePath, markdownTarget, isRichPreview, stripVerbatim, previewKey, WINDOWS_DIRECTORY };', context);
+const { Files, icon, prose, directory, watchPath, absolutePath, markdownTarget, isRichPreview, stripVerbatim, previewKey, WINDOWS_DIRECTORY } = context.api;
 const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
 async function flush() { await Promise.all(tasks.splice(0)); }
 function view() {
@@ -190,5 +194,45 @@ assert not is_directory(junction(os.path.join(sys.argv[1], "no-such-directory"))
   assert.equal(v.file, null); assert.equal(v.text, null);
   v.show('remote.md', cx); v.context = { key: 'another space' }; reads.shift()('# Wrong space'); await flush();
   assert.equal(v.text, null);
-  console.log('PASS: icon assets, Windows Unicode paths, Markdown/source, read races, binary/missing files, context isolation, code preview');
+  // Preview bridge: rich formats open in cria-file-preview when installed, fall back inline otherwise.
+  for (const name of ['doc.pdf', 'data.csv', 'a.tsv', 'cfg.json', 'pic.png', 'pic.svg', 'd.mmd', 'g.mermaid', 'a.sqlite', 'a.sqlite3', 'a.db', 'a.duckdb']) {
+    assert.equal(isRichPreview(name), true, name);
+  }
+  for (const name of ['README.md', 'index.ts', 'notes.txt']) {
+    assert.equal(isRichPreview(name), false, name);
+  }
+  assert.equal(stripVerbatim('\\\\?\\D:\\code\\a.pdf'), 'D:\\code\\a.pdf');
+  assert.equal(stripVerbatim('\\\\?\\UNC\\srv\\share\\a.pdf'), '\\\\srv\\share\\a.pdf');
+  assert.equal(previewKey('D:\\a.pdf', null), ':D:\\a.pdf');
+  const calls = [];
+  const origRun = context.run, origShared = context.shared, origPanes = context.panes;
+  context.run = (cmd, args) => calls.push([cmd, args]);
+  context.shared = () => null;
+  context.panes = () => [];
+  const bridge = view();
+  bridge.hasPreviewMod = true;
+  bridge.openEntry('report.pdf', cx);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], 'tab.new');
+  assert.equal(calls[0][1].mod, 'cria-file-preview');
+  assert.equal(calls[0][1].props.file, path.join(cwd, 'report.pdf'));
+  // Reuse existing live preview pane instead of duplicating a tab.
+  context.shared = key => key === 'cria-file-preview.open' ? { [previewKey(path.join(cwd, 'report.pdf'), null)]: 'pane-9' } : null;
+  context.panes = () => [{ pane: 'pane-9', mod: 'cria-file-preview' }];
+  bridge.openEntry('report.pdf', cx);
+  assert.equal(calls[1][0], 'pane.focus');
+  assert.equal(calls[1][1].pane, 'pane-9');
+  // Markdown stays inline even when cria-file-preview is installed.
+  bridge.openEntry('notes.md', cx);
+  assert.equal(bridge.file, 'notes.md');
+  reads.shift()('# Inline'); await flush();
+  assert.equal(bridge.text, '# Inline');
+  // Without cria-file-preview, rich formats fall back cleanly to inline read.
+  bridge.hasPreviewMod = false;
+  bridge.openEntry('data.json', cx);
+  assert.equal(bridge.file, 'data.json');
+  reads.shift()('{"ok":true}'); await flush();
+  assert.equal(bridge.code.value, '{"ok":true}');
+  Object.assign(context, { run: origRun, shared: origShared, panes: origPanes });
+  console.log('PASS: icon assets, Windows Unicode paths, Markdown/source, preview bridge, read races, binary/missing files, context isolation, code preview');
 })().catch(error => { console.error(error); process.exitCode = 1; });

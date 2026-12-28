@@ -1,0 +1,20 @@
+cria-file-preview in Herdr DIY derives from:
+- gsydler/herdr-cria (file-preview/mods/cria-file-preview)
+  commit 382ec64f62704724d9c41d3f3f777b1fb7cb9019
+  License: Apache-2.0 (see LICENSE)
+
+Additional bundled Mermaid renderer and notices:
+- werlang/herdr-file-editor (mods/file-editor/vendor/beautiful-mermaid.js,
+  beautiful-mermaid.LICENSES.txt, mermaid.js, mermaid-svg.js)
+  commit 468fc1f3bb058a4751fd70f804e4b6416d0d589a
+  License: MIT (see vendor/beautiful-mermaid.LICENSES.txt for bundled
+  beautiful-mermaid, elkjs EPL-2.0, and entities BSD-2-Clause notices)
+
+Local Herdr DIY modifications:
+- Integrated offline Mermaid SVG rendering in Markdown previews and standalone
+  .mmd / .mermaid files (pure JS UTF-8 length, cache under data/cria-file-preview/mermaid/).
+- Added read-only SQLite / DuckDB database preview (.sqlite, .sqlite3, .db, .db3,
+  .s3db, .duckdb) using Python stdlib sqlite3 (read-only URI) and DuckDB CLI (-readonly -json),
+  with magic-byte engine detection.
+- Kept mod.json at { "place": "none" } so Herdr-DIY.json requires no layout changes
+  and removing mods/cria-file-preview/ cleanly falls back to files-icons-markdown.
