@@ -9,13 +9,18 @@
 // env: { file, on, anchor (a #heading a link asked for), size: { width, height } of the body,
 //        navigate(file, cx, anchor?) }.
 // A new viewer: add it here and map its extensions in ../kinds.js.
-import code from "./code.js";
-import database from "./database.js";
-import image from "./image.js";
-import json from "./json.js";
-import markdown from "./markdown.js";
-import mermaid from "./mermaid.js";
-import pdf from "./pdf.js";
-import table from "./table.js";
+// Cache modules through import(), never the state returned by viewer.load().
+const loaders = {
+  code: () => import("./code.js"),
+  database: () => import("./database.js"),
+  image: () => import("./image.js"),
+  json: () => import("./json.js"),
+  markdown: () => import("./markdown.js"),
+  mermaid: () => import("./mermaid.js"),
+  pdf: () => import("./pdf.js"),
+  table: () => import("./table.js"),
+};
 
-export const VIEWERS = { code, database, image, json, markdown, mermaid, pdf, table };
+export async function loadViewer(kind) {
+  return (await loaders[kind]()).default;
+}

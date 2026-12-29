@@ -116,7 +116,7 @@ class UsageStatsTest(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.db = self.dir / 'cc-switch.db'
 
-    def make_db(self, path=None, wal=False, user_version=31, include_providers=True):
+    def make_db(self, path=None, wal=False, user_version=32, include_providers=True):
         path = Path(path) if path else self.db
         conn = sqlite3.connect(path)
         self.addCleanup(conn.close)
@@ -408,9 +408,47 @@ class UsageStatsTest(unittest.TestCase):
         self.assertEqual(result['status'], 'degraded')
         self.assertEqual(result['reason'], 'user_version_mismatch')
         self.assertEqual(result['user_version'], 30)
-        self.assertEqual(result['expected_user_version'], 31)
+        self.assertEqual(result['expected_user_version'], 32)
         self.assertEqual(result['totals']['requests'], 1)
         self.assertTrue(any('user_version_mismatch' in item for item in result['warnings']))
+
+    def test_newer_compatible_user_version_stays_ok(self):
+        conn = self.make_db(user_version=33)
+        self.add_log(conn, NOW, input_tokens=10)
+        conn.commit()
+        result = self.collect('today')
+        self.assertEqual(result['status'], 'ok')
+        self.assertNotIn('reason', result)
+        self.assertEqual(result['user_version'], 33)
+        self.assertEqual(result['expected_user_version'], 32)
+        self.assertEqual(result['totals']['requests'], 1)
+        self.assertTrue(any('user_version_newer' in item for item in result['warnings']))
+
+    def test_recent_logs_works_without_request_id_column(self):
+        conn = self.make_db()
+        conn.execute('DROP TABLE proxy_request_logs')
+        conn.execute(
+            'CREATE TABLE proxy_request_logs ('
+            'provider_id TEXT, app_type TEXT, model TEXT, '
+            'input_tokens INTEGER, output_tokens INTEGER, '
+            'cache_read_tokens INTEGER, cache_creation_tokens INTEGER, '
+            'input_token_semantics INTEGER, total_cost_usd REAL, '
+            'latency_ms REAL, first_token_ms REAL, status_code INTEGER, '
+            'created_at INTEGER, data_source TEXT)'
+        )
+        conn.execute(
+            'INSERT INTO proxy_request_logs '
+            '(provider_id, app_type, model, input_tokens, output_tokens, '
+            'cache_read_tokens, cache_creation_tokens, input_token_semantics, '
+            'total_cost_usd, latency_ms, first_token_ms, status_code, created_at, data_source) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ('p1', 'claude', 'm1', 10, 5, 0, 0, 2, 0.01, 100, None, 200, int(NOW.timestamp()), 'proxy'),
+        )
+        conn.commit()
+        result = self.collect('today')
+        self.assertEqual(result['status'], 'ok')
+        self.assertEqual(len(result['recent_logs']), 1)
+        self.assertEqual(result['recent_logs'][0]['model'], 'm1')
 
     def test_missing_optional_tables_still_ok(self):
         conn = self.make_db(include_providers=False)

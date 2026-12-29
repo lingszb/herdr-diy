@@ -241,12 +241,12 @@ export function glyph(app, size, t) {
     const el = agentIcons.agentGlyph?.(a, size, t);
     if (el) return el;
   } catch {}
-  return div().flex_none().text_size(Math.max(9, (size || 12) - 2)).text_color(t?.dim ?? t?.muted).child("•");
+  return div().size(size).flex_none().text_size(Math.max(9, size - 2)).text_color(t?.muted)
+    .child(a ? a[0].toUpperCase() : "?");
 }
 
 function agentIcon(app, size, t) {
-  const el = glyph(app, size, t);
-  return el ? div().flex_none().items_center().justify_center().child(el) : null;
+  return h_flex().size(size).flex_none().items_center().justify_center().child(glyph(app, size, t));
 }
 
 // Human-readable agent name for target labels; never falls back to a long terminal title.
@@ -617,12 +617,12 @@ export class Messages {
     return spawn ? (agentType(spawn.recipientApp) ?? recordAgent(spawn)) : null;
   }
 
-  partyIcon(id, record, appMap, t, size = 12) {
+  partyIcon(id, record, appMap, t, size = 16, app = null) {
     if (id === "You") {
-      return div().flex_none().items_center().justify_center()
+      return h_flex().size(size).flex_none().items_center().justify_center()
         .child(svg("mods/better-sidebar/icons/user.svg").size(size).flex_none().text_color(t.accent ?? t.foreground));
     }
-    return agentIcon(this.partyApp(id, record, appMap), size, t);
+    return agentIcon(app ?? this.partyApp(id, record, appMap), size, t);
   }
 
   // From → To line with each party's agent glyph before its ID.
@@ -631,8 +631,8 @@ export class Messages {
     const from = partyName(m.sender, m.senderLabel);
     const to = partyName(m.recipient, m.recipientLabel);
     const color = m.source === "diy" ? t.accent : t.muted;
-    const fromIcon = this.partyIcon(m.sender, m, map, t, 12);
-    const toIcon = this.partyIcon(m.recipient, m, map, t, 12);
+    const fromIcon = this.partyIcon(m.sender, m, map, t);
+    const toIcon = this.partyIcon(m.recipient, m, map, t);
     return h_flex().flex_1().min_w(0).gap(4).items_center().tooltip(`${from} → ${to}`)
       .child(fromIcon)
       .child(div().min_w(0).truncate().font_medium().text_color(color).child(from))
@@ -1081,20 +1081,19 @@ export class Messages {
 
   card(m, i, t) {
     const body = m.text ?? (m.visibility === "encrypted" ? "Encrypted content" : "Content unavailable");
-    const from = partyName(m.sender, m.senderLabel);
-    const to = partyName(m.recipient, m.recipientLabel);
-    const name = `${from} → ${to}`;
     const open = this.expanded === key(m);
-    const color = m.kind === "unconfirmed" ? t.blocked : m.kind === "hc_spawn" ? t.working : m.source === "diy" ? t.accent : t.muted;
     const files = this.fileChips(m, i, t);
     const rev = this.reviewBlock(m, i, t);
     return v_flex().id("msg-row-" + i).flex_none().p(10).gap(5).rounded(8).bg(t.chrome)
       .child(h_flex().gap(6).items_center()
-        .child(this.partyLine(m, t))
-        .when(Boolean(m.command), el => el.child(badge(m.command, t.accent)))
-        .when(Boolean(m.isReview), el => el.child(badge(m.verdict === "lgtm" ? "LGTM" : m.verdict === "changes" ? "CHANGES" : "REVIEW", m.verdict === "lgtm" ? t.done : t.blocked)))
+        .child(this.partyLine(m, t)))
+      .child(h_flex().gap(5).items_center()
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .child([m.source.toUpperCase(), kinds[m.kind] || m.kind, m.space, m.name].filter(Boolean).join(" · ")))
         .child(div().flex_none().text_size(11).text_color(t.dim).child(clock(m.time))))
-      .child(line(t, [m.source.toUpperCase(), kinds[m.kind] || m.kind, m.space, m.name].filter(Boolean).join(" · ")))
+      .when(Boolean(m.command || m.isReview), row => row.child(h_flex().gap(5).items_center()
+        .when(Boolean(m.command), el => el.child(badge(m.command, t.accent)))
+        .when(Boolean(m.isReview), el => el.child(badge(m.verdict === "lgtm" ? "LGTM" : m.verdict === "changes" ? "CHANGES" : "REVIEW", m.verdict === "lgtm" ? t.done : t.blocked)))))
       .child(div().text_color(m.text ? t.foreground : t.dim).child(open || body.length <= 240 ? body : body.slice(0, 240) + "…"))
       .when(Boolean(rev), el => el.child(rev))
       .when(Boolean(files), el => el.child(files))
@@ -1107,25 +1106,25 @@ export class Messages {
   bubble(m, thread, idx, t) {
     const map = this._renderMap ?? this.refreshAppMap(terminals());
     const leadParty = thread.parent || thread.parties[0];
-    const right = m.sender !== leadParty;
+    const right = thread.parties.includes("You") ? m.sender === "You" : m.sender !== leadParty;
     const from = partyName(m.sender, m.senderLabel);
     const body = m.text ?? (m.visibility === "encrypted" ? "Encrypted content" : "Content unavailable");
     const open = this.expanded === key(m);
     const files = this.fileChips(m, `${thread.id}-${idx}`, t);
     const rev = this.reviewBlock(m, `${thread.id}-${idx}`, t);
-    const bubbleBox = v_flex().flex_initial().max_w(290).p(8).gap(4).rounded(8)
+    const bubbleBox = v_flex().flex_initial().min_w(0).max_w(360).p(10).gap(6).rounded(8)
       .bg(right ? t.accent + "14" : t.chrome)
       .border_1().border_color(m.isReview ? t.blocked + "55" : t.border)
       .child(h_flex().gap(5).items_center()
-        .child(this.partyIcon(m.sender, m, map, t, 11))
+        .child(this.partyIcon(m.sender, m, map, t, 18))
         .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(right ? t.accent : t.foreground).child(from))
         .when(Boolean(m.command), el => el.child(badge(m.command, m.kind === "hc_spawn" ? t.working : t.muted)))
         .when(Boolean(m.isReview), el => el.child(badge(m.verdict === "lgtm" ? "LGTM" : m.verdict === "changes" ? "CHANGES" : "REVIEW", m.verdict === "lgtm" ? t.done : t.blocked)))
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(shortClock(m.time))))
-      .child(div().text_size(12.2).text_color(m.text ? t.foreground : t.dim).child(open || body.length <= 260 ? body : body.slice(0, 260) + "…"))
+      .child(div().text_size(13).text_color(m.text ? t.foreground : t.dim).child(open || body.length <= 260 ? body : body.slice(0, 260) + "…"))
       .when(Boolean(rev), el => el.child(rev))
       .when(Boolean(files), el => el.child(files))
-      .when(body.length > 260 || Boolean(m.rawCommand), el => el.child(button(`bmore-${thread.id}-${idx}`, open ? "Less" : "Cmd", cx => {
+      .when(body.length > 260 || Boolean(m.rawCommand), el => el.child(button(`bmore-${thread.id}-${idx}`, open ? "Less" : "Details", cx => {
         this.expanded = open ? null : key(m); cx.notify();
       }, t)))
       .when(open && Boolean(m.rawCommand), el => el.child(line(t, m.rawCommand)));
@@ -1147,7 +1146,7 @@ export class Messages {
     const titleText = text => div().min_w(0).truncate().font_medium().text_size(12.2).text_color(t.foreground).child(text);
     const addParty = (id, label) => {
       const app = this.threadPartyApp(id, thread.records, map);
-      titleNode.child(glyph(app, 13, t)).child(titleText(label));
+      titleNode.child(this.partyIcon(id, null, map, t, 16, app)).child(titleText(label));
       return titleNode;
     };
     if (thread.parent && thread.child) {
@@ -1185,7 +1184,7 @@ export class Messages {
         .child(div().flex_none().text_size(10.5).text_color(t.dim).child(shortClock(thread.lastTime))))
       .when(!isOpen, el => el.child(div().px(9).py(4).text_size(11).text_color(t.dim).child(meta)));
     if (isOpen) {
-      const body = v_flex().p(8).gap(6)
+      const body = v_flex().p(8).gap(9)
         .child(div().text_size(11).text_color(t.dim).child(meta))
         .children(thread.records.map((m, j) => this.bubble(m, thread, j, t)));
       if (thread.files.length) {
@@ -1258,10 +1257,10 @@ export class Messages {
         .children(["Threads", "Timeline"].map(m => button("mode-" + m, m, cx => {
           this.mode = m; cx.notify();
         }, t, m === this.mode)))
-        .child(div().w(1).h(14).bg(t.border))
-        .children(["All", "Messages", "Requests", "Reviews"].map(f => button(f, f === "Messages" ? "Msgs" : f, cx => {
-          this.filter = f; this.limit = 40; cx.notify();
-        }, t, f === this.filter))));
+        .child(row().flex_wrap()
+          .children(["All", "Messages", "Requests", "Reviews"].map(f => button(f, f === "Messages" ? "Msgs" : f, cx => {
+            this.filter = f; this.limit = 40; cx.notify();
+          }, t, f === this.filter)))));
     if (this.issue || this.info) box.child(line(t, this.issue || this.info));
     const list = v_flex().id("msg-history").flex_1().min_h(0).overflow_y_scrollbar().gap(8);
     if (!matches.length) list.child(line(t, this.busy ? "Loading…" : "No matching A2A records yet. Auto-scan watches live terminals every 2s."));

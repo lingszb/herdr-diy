@@ -1,7 +1,8 @@
+import { hostPlatform } from "./host.js";
 // Schedules one visible Mermaid diagram at a time and caches flattened SVGs under
 // data/cria-file-preview/mermaid/. Uses only herdr APIs (no Node built-ins).
-import { appHome, checking, exec, readTextFile, window, writeTextFile } from "herdr";
-import { flattenMermaidSvg, mermaidKey, mermaidSourceFits, readMermaidSvgSize, utf8ByteLength } from "./mermaid-svg.js";
+import { appHome, checking, exec, readTextFile, writeTextFile } from "herdr";
+import { diagramSource, flattenMermaidSvg, mermaidKey, mermaidSourceFits, readMermaidSvgSize, utf8ByteLength } from "./mermaid-svg.js";
 import { powershell, win } from "./platform.js";
 
 const CACHE_DIR = "data/cria-file-preview/mermaid";
@@ -67,7 +68,7 @@ export class MermaidDiagrams {
 }
 
 async function ensureDir(dir) {
-  if (window()?.platform === "windows") {
+  if (hostPlatform() === "windows") {
     await exec(...powershell("[void][IO.Directory]::CreateDirectory($args[0])", win(dir))).catch(() => null);
   } else {
     await exec("mkdir", ["-p", dir]).catch(() => null);
@@ -86,7 +87,7 @@ async function drawDiagram({ key, source, colors }) {
     if (cachedSize) return { status: "ready", src, ...cachedSize };
 
     const { renderMermaidSVG } = await import("./vendor/beautiful-mermaid.js");
-    const svg = flattenMermaidSvg(renderMermaidSVG(source, { ...colors, transparent: true }));
+    const svg = flattenMermaidSvg(renderMermaidSVG(diagramSource(source), { ...colors, transparent: true }));
     if (utf8ByteLength(svg.text) > MAX_SVG_BYTES) return DIAGRAM_TOO_LARGE;
     await ensureDir(dir);
     try {
@@ -104,7 +105,7 @@ async function drawDiagram({ key, source, colors }) {
 }
 
 function pruneOldDrawings(dir) {
-  if (window()?.platform === "windows") return;
+  if (hostPlatform() === "windows") return;
   pruning ??= exec("find", [dir, "-name", "*.svg", "-type", "f", "-mtime", "+30", "-delete"]).catch(() => null);
   return pruning;
 }

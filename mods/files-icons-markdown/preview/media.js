@@ -1,9 +1,10 @@
+import { hostPlatform } from "./host.js";
 // Pictures for image(), which reads only from the Herdr home: a local picture file is
 // copied into data/cria-file-preview/, named by its path and modification time; a web
 // image, once the person asked, is downloaded there (https only, 5 MB, 10 s, image
 // types only). Each is measured: sips on macOS, `file` on Linux, WPF on
 // Windows, the SVG's own width/height or viewBox.
-import { exec, appHome, window } from "herdr";
+import { exec, appHome } from "herdr";
 import { extension, viewerFor } from "./kinds.js";
 import { svgSize } from "./svg-size.js";
 import { imageExtension } from "./mime.js";
@@ -11,7 +12,7 @@ import { programs, pictureSize } from "./programs.js";
 import { readText } from "./viewers/text.js";
 
 const DIR = () => `${appHome().split("\\").join("/")}/data/cria-file-preview`;
-const here = () => programs(window()?.platform);
+const here = () => programs(hostPlatform());
 
 // A short, stable name for a path (FNV-1a).
 export function key(text) {

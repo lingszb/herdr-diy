@@ -1,11 +1,19 @@
 # Herdr DIY
-当前唯一自定义布局为 **Herdr-DIY**。左侧使用 Better Sidebar 3.10.0，右侧集成彩色图标与 Markdown 预览、Better Changes 2.7.0 和 Git & PR。
+当前唯一自定义布局为 **Herdr-DIY**。左侧使用 Better Sidebar 3.10.0，右侧集成彩色图标与多格式文件预览、Better Changes 2.7.0 和 Git & PR。
 
 - [上游版本与第一阶段验证](docs/upstream.md)
 - [侧栏安装与验证](docs/sidebar-validation.md)
 - [右侧 Git 增强准备](docs/right-git-plan.md)
 - [Better Sidebar 上游来源](vendor/better-sidebar/UPSTREAM.md)
 - [Herdr 0.1.21 同步记录](docs/herdr-021-sync.md)
+
+## 模块加载与后台刷新
+
+Herdr 0.1.21 在布局块首次显示时创建实例，隐藏后保留状态和定时器。Better Sidebar 保留侧栏、标签、通知和 Agent 监听的直接依赖，首次进入 Messages 或 Usage 时再加载对应视图。Git & PR 通过 Git Tools 按需打开。
+
+Files 根据文件类型导入查看器，只有遇到 Mermaid 图时才加载绘图库。新增格式时，在 `preview/kinds.js` 注册扩展名，在 `preview/viewers/index.js` 添加对应的字面量 `import()`。Herdr 限制跨 mod 目录导入，新增依赖还需核对同步脚本。运行 `node --test tests/mod-loading.test.mjs` 检查静态依赖和按需加载路径，实际渲染需在独立实例验证。
+
+Files 文件树隐藏或正在预览时，文件变更合并到返回时刷新。Changes 隐藏时延后自动 Git 查询，保留主动刷新和独立 diff 页的行为。
 
 ## 更新已有的完整 DIY 安装
 
@@ -54,11 +62,11 @@ pwsh -NoProfile -File .\scripts\sync-herdr-019.ps1
 一个合并后的原生 Files mod，不需要另外安装两个上游 mod。
 
 - 复用 cybertron288/herdr-mods 的 Material Icon Theme 图标及匹配规则。
-- 复用 regally7011/herdr-files-markdown 的 Files 内 Markdown 预览、Source / Preview 切换和本地监听刷新。
+- 在同一个 Files mod 中整合 Markdown、代码、图片、PDF、CSV / TSV、JSON、Mermaid、SQLite 和 DuckDB 预览。面板、标签页和分屏共用 `preview/` 下的查看器，不再需要单独安装 `cria-file-preview`。
 - 支持 `.md`、`.mdx`、`.markdown`（MDX 按 Markdown 阅读，不执行组件）。预览隐藏开头的 YAML frontmatter，源码保留。
 - 普通文件继续使用只读代码预览，二进制和不可读文件显示提示，文本最多预览 400,000 字符。
 - 修复本地 Windows watcher 的 `\\?\` / UNC 路径比较，以及快速切换文件时旧请求覆盖新内容的问题。
-- 图标资源全部位于 `mods/files-icons-markdown/`，不依赖 `mods/file-icons/` 或 `mods/files-markdown/`。不加入图片缓存和外部 Markdown Browser 菜单，不新增第三方运行依赖。
+- 图标资源全部位于 `mods/files-icons-markdown/`，不依赖 `mods/file-icons/` 或 `mods/files-markdown/`。图片与 PDF 的本地缓存位于 Herdr 应用目录的 `data/cria-file-preview/`，网页图片需主动加载。数据库只读，SQLite 需要 Python，DuckDB 需要 DuckDB CLI。
 
 上游提交及许可证见 [NOTICE](mods/files-icons-markdown/NOTICE)。
 
@@ -76,7 +84,7 @@ pwsh -NoProfile -File .\scripts\install.ps1
 
 ## 使用及恢复
 
-点击顶部 **Files**，点击 Markdown 文件后直接在同一面板阅读。**Source** 切到只读源码，**Preview** 切回渲染，左上角 **←** 返回文件列表。
+点击顶部 **Files**，单击文件或按 Enter 在右侧预览。左上角 **↗** 将当前文件打开到中央标签页，**←** 返回上一个文件或文件列表。右键菜单也可明确选择标签页或分屏。Markdown 的 **Source** 切到只读源码，**Preview** 切回渲染。
 
 本次安装前的 layout 为 `main`，可以随时返回：
 
@@ -91,6 +99,7 @@ herdr-app do layout.switch --name main
 ```powershell
 node --check .\mods\files-icons-markdown\main.js
 node .\tests\files.cjs
+node --test .\tests\cria-file-preview.test.mjs
 # Herdr 是 Windows GUI 程序，用管道等待检查结束并取得真实退出码。
 herdr-app check .\mods\files-icons-markdown 2>&1 | Out-Host
 if ($LASTEXITCODE -ne 0) { throw 'Mod check failed' }

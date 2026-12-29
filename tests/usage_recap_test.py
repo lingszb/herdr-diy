@@ -198,6 +198,23 @@ class UsageRecapTest(unittest.TestCase):
         self.assertEqual(all_apps['log_requests'], 3)
         self.assertEqual(all_apps['projects'][0]['requests'], 3)
 
+    def test_codex_state_db_falls_back_to_latest_version(self):
+        conn = self.make_db()
+        codex_dir = self.home / '.codex'
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        for name, cwd in (('state_4.sqlite', '/old'), ('state_6.sqlite', '/new')):
+            db = sqlite3.connect(codex_dir / name)
+            db.execute('CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT)')
+            db.execute('INSERT INTO threads (id, cwd) VALUES (?, ?)', ('thr-v6', cwd))
+            db.commit()
+            db.close()
+        self.add_log(conn, 1000, app='codex', session='thr-v6')
+        conn.commit()
+        result = usage_recap.collect_recap(conn, [], [], None, home=self.home)
+        self.assertEqual(result['unmatched_requests'], 0)
+        self.assertEqual(len(result['projects']), 1)
+        self.assertEqual(result['projects'][0]['path'], '/new')
+
     def test_session_limit_marks_truncated_and_unmatched(self):
         conn = self.make_db()
         self.add_codex([('thr-1', '/work/p')])

@@ -45,7 +45,7 @@ if __name__ == '__main__':
         db = Path(folder) / 'synthetic.db'
         conn = sqlite3.connect(db)
         conn.executescript(DDL + """
-            PRAGMA user_version=31;
+            PRAGMA user_version=32;
             CREATE INDEX log_time ON proxy_request_logs(created_at);
         """)
         today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)

@@ -70,7 +70,13 @@ export const gitMethods = {
   },
 
   refresh(cx, { after = 0, force = false } = {}) {
-    if (checking() || this.loading || this.busy || (!force && window()?.active === false)) return;
+    if (checking()) return;
+    if (!force && this.sidebarHidden()) {
+      this.deferredRefresh = true;
+      return;
+    }
+    if (this.loading || this.busy || (!force && window()?.active === false)) return;
+    this.deferredRefresh = false;
     const { cwd, on } = this.location();
     const context = this.contextKey();
     if (context !== this.context) this.startNewContext(context);

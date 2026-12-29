@@ -68,10 +68,16 @@ export const sidebarMethods = {
 
   // ── Sidebar ───────────────────────────────────────────────────────────────
 
-  render() {
+  render(cx) {
     if (this.mode === "panel-key") return div();
     if (this.mode === "pane-header") return this.renderPaneHeader();
     if (this.mode === "diff") return this.renderDiff();
+    if (this.deferredRefresh && !this.loading && !this.busy && !this.resumeTimer && !this.sidebarHidden()) {
+      this.resumeTimer = cx.timer.after(0, ctx => {
+        this.resumeTimer = null;
+        this.refresh(ctx, { after: Date.now() });
+      });
+    }
     return Panel({ id: "better-changes" })
       .child(this.renderHeader())
       .child(

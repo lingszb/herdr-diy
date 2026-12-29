@@ -1,9 +1,10 @@
+import { hostPlatform } from "./host.js";
 // The menu part: the preview header's ⋯ menu, a popup copy of this mod, with actions on
 // the shown file. Each runs the command for its system (platform.js); one the system
 // can't do is left out, and opening and revealing need the file on this computer.
 import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
-import { props, theme, openOverlay, closeOverlay, notify, exec, home, window, settings } from "herdr";
+import { props, theme, openOverlay, closeOverlay, notify, exec, home, settings } from "herdr";
 import { openInEditor } from "./editor.js";
 import { dirname, native, relativePath } from "./paths.js";
 import { commands, revealLabel } from "./platform.js";
@@ -13,13 +14,13 @@ import { repoCommand, parseRepo } from "./git-repo.js";
 const ROW = 30;
 
 export function openMenu(file, on) {
-  openOverlay({ mod: "cria-file-preview", kind: "popup", width: 240, props: { part: "menu", file, on } });
+  openOverlay({ mod: "files-icons-markdown", kind: "popup", width: 240, props: { part: "menu", file, on } });
 }
 
 export class FileMenu {
   init(_props, cx) {
     const { file, on } = props();
-    this.system = systemOf(window()?.platform, on, settings()?.wsl);
+    this.system = systemOf(hostPlatform(), on, settings()?.wsl);
     this.tools = new Set();
     this.relative = relativePath(file, null, home());
     cx.spawn(async (cx) => {

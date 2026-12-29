@@ -46,8 +46,8 @@ function okData({ window = "7d", db = "abc", start = "2026-12-16" } = {}) {
     generated_at: 1766400000,
     fingerprint: "fp-" + window,
     db,
-    user_version: 31,
-    expected_user_version: 31,
+    user_version: 32,
+    expected_user_version: 32,
     totals: {
       requests: 12, success_requests: 11, non_200_requests: 1, non_200_ratio: 0.083333,
       uncached_input_tokens: 100, total_input_tokens: 1000, cache_read_tokens: 900,
@@ -412,13 +412,13 @@ test("unavailable state shows a message and no dashboard", async () => {
 });
 
 test("degraded state shows the banner and still renders available data", async () => {
-  const mismatch = { ...okData(), status: "degraded", reason: "user_version_mismatch", user_version: 30, warnings: ["user_version_mismatch: expected 31, got 30"] };
+  const mismatch = { ...okData(), status: "degraded", reason: "user_version_mismatch", user_version: 30, warnings: ["user_version_mismatch: expected 32, got 30"] };
   const { mod } = harness({ response: mismatch });
   await flush();
   const tree = mod.render();
   const banner = find(tree, "usage-state-degraded");
   assert.ok(banner);
-  assert.match(text(banner), /version 30 \(expected 31\)/);
+  assert.match(text(banner), /version 30 \(expected 32\)/);
   assert.ok(find(tree, "usage-dashboard"), "data still shown");
   const schema = harness({
     response: { status: "degraded", reason: "schema_changed", window: "7d", missing_tables: ["usage_daily_rollups"], missing_columns: { proxy_request_logs: ["latency_ms"] }, warnings: ["schema_changed"] },
@@ -712,8 +712,8 @@ test("providers and budgets match on (app_type, provider_id) when ids collide ac
 
 test("wiring: main.js registers usage, layout declares the usage block, sync script includes the files", () => {
   const main = fs.readFileSync(path.join(runtime, "main.js"), "utf8");
-  assert.match(main, /import \{ Usage \} from "\.\/views\/usage\.js"/);
-  assert.match(main, /usage: Usage/);
+  assert.match(main, /usage: .*import\("\.\/views\/usage\.js"\).*\.Usage/);
+  assert.doesNotMatch(main, /^import .*from "\.\/views\/usage\.js"/m);
   const layout = JSON.parse(fs.readFileSync(path.join(runtime, "../../layouts/Herdr-DIY.json"), "utf8"));
   const walk = (n) => [n, ...(n.children ?? []).flatMap(walk)];
   const stack = walk(layout).find((n) => n.id === "panel-body");

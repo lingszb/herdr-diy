@@ -1,4 +1,4 @@
-// How a file opens in cria-file-preview: a new tab, or a split beside the focused
+// How a file opens in Files: a new tab, or a split beside the focused
 // pane, or the pane already showing it. Pure, so node --test covers it.
 
 // Shared keys. OPEN: "<on>:<file>" -> the pane the opener made for it. MOVED:
@@ -14,11 +14,11 @@ export function shownIn(open, moved, file, on, alive) {
 
 export const MODES = ["tab", "split-right", "split-down"];
 
-/** The app command, as [name, args], that shows `file` (on machine `on`) in cria-file-preview. */
+/** The app command, as [name, args], that shows `file` (on machine `on`) in Files. */
 export function openCommand({ file, on = null, mode = "tab" }) {
-  const props = { file, on };
+  const props = { part: "preview", file, on };
   if (mode === "split-right" || mode === "split-down") {
-    return ["pane.split", { direction: mode === "split-down" ? "down" : "right", mod: "cria-file-preview", props }];
+    return ["pane.split", { direction: mode === "split-down" ? "down" : "right", mod: "files-icons-markdown", props }];
   }
-  return ["tab.new", { name: file.split(/[\\/]/).pop(), mod: "cria-file-preview", props }];
+  return ["tab.new", { name: file.split(/[\\/]/).pop(), mod: "files-icons-markdown", props }];
 }

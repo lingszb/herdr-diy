@@ -40,7 +40,7 @@ function load(source) {
     get: (_, key) => key === 'when' ? (condition, fn) => condition ? fn(element) : element : () => element,
   });
   const context = vm.createContext({
-    View: class {}, window: () => ({ platform: 'windows' }),
+    View: class {}, hostPlatform: () => 'windows', window: () => ({ platform: 'windows' }),
     spaces: () => [{ active: true, folder: fixture }], panes: () => [], focused: () => ({}),
     VirtualListScrollHandle: { new: () => ({}) }, Scrollbar: { vertical: () => element },
     h_flex: () => { rowsBuilt++; return element; },

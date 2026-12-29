@@ -21,7 +21,7 @@ export default {
       raw, editor: raw ? codeState(text, "text") : null, id: `cria-file-preview-table-${++views}` };
   },
 
-  toolbar: (state) => h_flex().gap(8).items_center().text_size(12).text_color(theme().dim)
+  toolbar: (state) => h_flex().flex_wrap().gap(8).items_center().text_size(12).text_color(theme().dim)
     .child(`${state.body.length.toLocaleString()}${state.truncated ? "+" : ""} rows × ${state.widths.length} columns`)
     .when(state.raw, (el) => el.child(wrapButton(state)))
     .child(rawToggle(state, "Table", "text")),

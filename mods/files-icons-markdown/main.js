@@ -1,28 +1,31 @@
 import { repoStatus } from "./repo-status.js";
 // Combined from cybertron288/herdr-mods file-icons and regally7011/herdr-files-markdown.
-// Local changes: isolated asset paths, inline Markdown only, guarded reads; see NOTICE.
+import { hostPlatform } from "./preview/host.js";
+import { Preview } from "./preview/preview.js";
+import { FileMenu } from "./preview/menu.js";
+import { OPEN, MOVED, previewId, shownIn, openCommand } from "./preview/open-file.js";
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState, TextView, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, checking, props, openOverlay, closeOverlay, notify, appHome, run, shared, setShared } from "herdr";
+import { v_flex, h_flex, v_virtual_list, VirtualListScrollHandle, Scrollbar } from "gpui-base";
+import { spaces, panes, focused, exec, watchFolder, theme, settings, window, layout, checking, props, openOverlay, closeOverlay, notify, run, shared, setShared } from "herdr";
 
 import ICONS from "./icons.js";
 
-const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
-// Markdown files render formatted in the preview instead of as source.
-const MARKDOWN = /\.(md|mdx|markdown)$/i;
-// Formats routed directly to cria-file-preview when installed (falls back inline if removed).
-const RICH_PREVIEW = /\.(pdf|csv|tsv|json|png|jpe?g|gif|webp|svg|bmp|tiff?|heic|mmd|mermaid|sqlite3?|db3?|s3db|duckdb)$/i;
-const CRIA_OPEN = "cria-file-preview.open", CRIA_MOVED = "cria-file-preview.moved";
-const isRichPreview = (path) => Boolean(path && RICH_PREVIEW.test(path));
 const stripVerbatim = (path) => path.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
-const previewKey = (file, on) => `${on ?? ""}:${file}`;
-const prose = (text) => text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
 // Windows watchFolder returns extended paths (\\?\C:\... or \\?\UNC\server\...).
 function watchPath(path, on) {
-  if (on || window()?.platform !== "windows") return path;
+  if (on || hostPlatform() !== "windows") return path;
   return path.replace(/\\/g, "/").replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "").toLowerCase();
 }
 const PER_FOLDER = 500, TOTAL = 5000;
+
+// A stack keeps previously opened blocks alive. Only follow its selected child.
+function showsFiles(node) {
+  if (!node || node.hidden) return false;
+  if (node.content?.mod === "files-icons-markdown") return true;
+  const children = node.children ?? [];
+  if (node.type === "stack") return showsFiles(children.find(c => c.id === node.active) ?? children[0]);
+  return children.some(showsFiles);
+}
 const WINDOWS_DIRECTORY = `
 import json, os, stat, sys
 
@@ -60,23 +63,6 @@ print(json.dumps(folders + files[:limit - len(folders)], separators=(",", ":")))
 function absolutePath(root, path, windows) {
   const full = `${root.replace(windows ? /[\\/]+$/ : /\/+$/, "")}/${path}`;
   return windows ? full.replace(/\//g, "\\") : full;
-}
-
-function markdownTarget(file, url) {
-  let path;
-  try { path = decodeURIComponent(url.split(/[?#]/, 1)[0]); }
-  catch { return null; }
-  if (!path || /^(?:[\\/]|[a-z][a-z0-9+.-]*:)|[\x00-\x1f]/i.test(path)) return null;
-  const parts = file.split("/").slice(0, -1);
-  for (const part of path.split(/[\\/]/)) {
-    if (part === "..") {
-      if (!parts.length) return null;
-      parts.pop();
-    } else if (part && part !== ".") {
-      parts.push(part);
-    }
-  }
-  return parts.length ? parts.join("/") : null;
 }
 
 const DIR = "mods/files-icons-markdown";
@@ -120,7 +106,7 @@ async function directory(path, on) {
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
-  if (!on && window()?.platform === "windows") {
+  if (!on && hostPlatform() === "windows") {
     let result;
     try {
       result = await exec("python", ["-I", "-S", "-X", "utf8", "-c", WINDOWS_DIRECTORY, path, String(PER_FOLDER + 1)], { on });
@@ -148,6 +134,12 @@ async function directory(path, on) {
 
 export default class Files extends View {
   init(_props, cx) {
+    const part = props()?.part;
+    if (part === "preview" || part === "menu") {
+      this.part = part === "menu" ? new FileMenu() : new Preview();
+      this.part.init(props(), cx);
+      return;
+    }
     if (props()?.copyPath) {
       this.menuIndex = 0;
       this.menuFocus = cx.focus_handle();
@@ -159,12 +151,14 @@ export default class Files extends View {
     this.lastCwdByTab = new Map();
     this.lastCwdBySpace = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
-    this.hasPreviewMod = false;
     this.treeFocus = cx.focus_handle();
     if (checking()) return;
-    this.checkPreviewMod(cx);
     this.refresh(cx);
     cx.timer.every(10000, cx => {
+      if (!this.treeVisible()) {
+        if (!this.watched || Date.now() - this.lastFullRefresh >= 60000) this.deferred = true;
+        return;
+      }
       // A live watcher refreshes local directories as they change. Poll remote
       // and unsupported directories, and reconcile after a missed notification.
       if (this.key() !== this.context?.key || !this.watched || Date.now() - this.lastFullRefresh >= 60000) this.refresh(cx);
@@ -172,58 +166,24 @@ export default class Files extends View {
     });
   }
 
-  checkPreviewMod(cx) {
-    cx.spawn(async cx => {
-      try {
-        const home = appHome().replace(/\\/g, "/");
-        const exists = await readTextFile(`${home}/mods/cria-file-preview/main.js`);
-        this.hasPreviewMod = exists !== null;
-      } catch {
-        this.hasPreviewMod = false;
-      }
-      cx.notify();
+  treeVisible() {
+    return !this.preview && window()?.active !== false && showsFiles(layout());
+  }
+
+  openInPreview(file, on, mode, cx) {
+    const before = new Set(panes().map(p => p.pane));
+    const existing = shownIn(shared(OPEN), shared(MOVED), file, on, before);
+    if (existing) return run("pane.focus", { pane: existing });
+    run(...openCommand({ file, on, mode }));
+    cx.timer.after(250, () => {
+      const added = panes().find(p => p.mod === "files-icons-markdown" && !before.has(p.pane));
+      if (!added) return;
+      const id = previewId(file, on);
+      setShared(OPEN, { ...(shared(OPEN) ?? {}), [id]: added.pane });
+      const moved = { ...(shared(MOVED) ?? {}) };
+      delete moved[id];
+      setShared(MOVED, moved);
     });
-  }
-
-  openEntry(path, cx) {
-    if (this.hasPreviewMod && isRichPreview(path)) {
-      this.openInPreview(path, "tab", cx);
-      return;
-    }
-    this.show(path, cx);
-  }
-
-  openInPreview(path, mode = "tab", cx = null) {
-    const windows = !this.on ? window()?.platform === "windows" : /^(?:[a-z]:[\\/]|\\\\)/i.test(this.root);
-    const file = stripVerbatim(absolutePath(this.root, path, windows));
-    const on = this.on ?? null;
-    const id = previewKey(file, on);
-    const openMap = shared(CRIA_OPEN) ?? {};
-    const movedMap = shared(CRIA_MOVED) ?? {};
-    const alive = new Set(panes().map(p => p.pane));
-    const existing = openMap[id];
-    if (existing && alive.has(existing) && (movedMap[id] ?? file) === file) {
-      run("pane.focus", { pane: existing });
-      return;
-    }
-    const before = alive;
-    const props = { file, on };
-    if (mode === "split-right" || mode === "split-down") {
-      run("pane.split", { direction: mode === "split-down" ? "down" : "right", mod: "cria-file-preview", props });
-    } else {
-      run("tab.new", { name: path.split(/[\\/]/).pop(), mod: "cria-file-preview", props });
-    }
-    if (cx?.timer) {
-      cx.timer.after(250, () => {
-        const added = panes().find(p => p.mod === "cria-file-preview" && !before.has(p.pane));
-        if (added) {
-          setShared(CRIA_OPEN, { ...(shared(CRIA_OPEN) ?? {}), [id]: added.pane });
-          const nextMoved = { ...(shared(CRIA_MOVED) ?? {}) };
-          delete nextMoved[id];
-          setShared(CRIA_MOVED, nextMoved);
-        }
-      });
-    }
   }
 
   watch(root, cx) {
@@ -235,28 +195,36 @@ export default class Files extends View {
         while (this.context === context) {
           const watch = this.folderWatch = watchFolder(root);
           const changed = await watch;
-          if (!this.current(context) || !changed.length) break;
+          if (this.context !== context || !changed.length) break;
+          // One full reconciliation on return replaces any number of hidden saves.
+          if (!this.treeVisible()) { this.deferred = true; this.deferredSaveAt = Date.now(); continue; }
+          if (!this.current(context)) break;
+          if (this.deferred) { this.refresh(cx); continue; }
           // Windows watchers return backslashes; normalize only for local Windows files.
           const normalize = p => watchPath(p, this.on);
           const affected = new Set();
           const rootKey = normalize(root).replace(/\/$/, "");
-          for (const path of changed.map(normalize)) {
-            if (path === rootKey || path === normalize(root) || !path.startsWith(rootKey + "/")) {
+          const folders = ["", ...this.folders].map(folder => [folder, folder ? rootKey + "/" + normalize(folder) : rootKey]);
+          for (const entry of changed) {
+            const path = normalize(entry);
+            if (path === rootKey || !path.startsWith(rootKey + "/")) {
               for (const folder of ["", ...this.folders]) affected.add(folder);
               break;
             }
             const parent = path.slice(0, path.lastIndexOf("/"));
-            for (const folder of ["", ...this.folders]) {
-              const folderPath = folder ? `${rootKey}/${normalize(folder)}` : rootKey;
+            for (const [folder, folderPath] of folders) {
               if (folderPath === parent || folderPath === path || folderPath.startsWith(path + "/")) affected.add(folder);
             }
           }
           for (const folder of affected) this.dirtyFolders.add(folder);
           this.dirtyAfter = Date.now();
           this.refresh(cx, this.dirtyAfter);
-          if (this.file && this.isMarkdown && changed.some(p => normalize(p) === normalize(`${root}/${this.file}`) || normalize(p) === normalize(root))) this.show(this.file, cx);
         }
-      } catch { if (this.context === context) this.watched = null; }
+      } catch {
+        // The periodic refresh below also covers unsupported watches.
+      } finally {
+        if (this.context === context) this.watched = null;
+      }
     });
   }
 
@@ -358,6 +326,9 @@ export default class Files extends View {
       if (saved?.file) this.show(saved.file, cx);
     }
     if (!cwd || this.loading || (!changed && window()?.active === false)) return;
+    const deferredSaveAt = changed ? 0 : this.deferredSaveAt;
+    this.deferredSaveAt = 0;
+    this.deferred = false;
     const context = this.context;
     const folders = after ? [...this.dirtyFolders] : ["", ...this.folders];
     this.dirtyFolders.clear();
@@ -397,7 +368,7 @@ export default class Files extends View {
         if (top?.code === 0) {
           // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would refresh again.
           const root = top.stdout.trim();
-          const scan = await repoStatus(root, on ?? null, { after }, cx, () => this.current(context));
+          const scan = await repoStatus(root, on ?? null, { after: deferredSaveAt || after, urgent: Boolean(deferredSaveAt) }, cx, () => this.current(context));
           if (!scan) return;
           const { status } = scan;
           if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean)) {
@@ -411,7 +382,7 @@ export default class Files extends View {
       finally {
         if (this.context === context) {
           this.loading = false;
-          if (this.dirtyAfter) this.refresh(cx, this.dirtyAfter);
+          if (this.dirtyAfter && !this.deferred) this.refresh(cx, this.dirtyAfter);
         }
         cx.notify();
       }
@@ -449,46 +420,25 @@ export default class Files extends View {
   }
 
   show(path, cx) {
-    // A reload of the same file keeps what it showed until the new content is read.
-    const request = this.fileRequest = (this.fileRequest ?? 0) + 1;
-    const same = path === this.file;
-    this.code?.release(); this.code = null; if (!same) { this.text = null; this.markdownSource = false; }
-    this.file = path; this.fileError = null;
-    this.isMarkdown = Boolean(path && MARKDOWN.test(path));
-    if (!path || !cx) return;
-    const context = this.context, root = this.root, on = this.on;
-    cx.spawn(async cx => {
-      try {
-        const text = await readTextFile(`${root}/${path}`, { on });
-        if (request !== this.fileRequest || this.file !== path || !this.current(context)) return;
-        if (text === null) { this.text = null; this.fileError = "This file is no longer available"; return; }
-        if (text.includes("\0")) { this.text = null; this.fileError = "Binary file · no text preview"; return; }
-        const value = text.length > 400000 ? text.slice(0, 400000) + "\n… (file truncated)" : text;
-        if (this.isMarkdown) {
-          this.text = value;
-          if (this.markdownSource) this.code = this.editor(value, "md");
-          return;
-        }
-        const ext = path.includes(".") ? path.split(".").pop().toLowerCase() : "txt";
-        this.code = this.editor(value, LANG[ext] ?? ext);
-      } catch { if (request === this.fileRequest && this.file === path && this.current(context)) this.fileError = "Cannot preview this file (binary, too large, or unreadable)"; }
-      finally { cx.notify(); }
-    });
+    this.preview?.close();
+    this.preview = null;
+    this.file = path;
+    if (!path) return;
+    const windows = !this.on ? hostPlatform() === "windows" : /^(?:[a-z]:[\\/]|\\\\)/i.test(this.root);
+    const file = stripVerbatim(absolutePath(this.root, path, windows));
+    const preview = this.preview = new Preview();
+    preview.init({ file, on: this.on, inline: {
+      root: this.root,
+      icon: path => image(icon(path.replaceAll("\\", "/"), false, false, Boolean(settings().dark))).size(14).flex_none(),
+      back: cx => { this.show(null); this.treeFocus.focus(); cx.notify(); },
+      expand: cx => this.openInPreview(preview.file, preview.on, "tab", cx),
+    } }, cx);
   }
 
-  editor(value, language) {
-    const t = theme();
-    return EditorState.new({ language, readonly: true, value,
-      font_family: settings().font_family, font_size: 12,
-      syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
-  }
-
-  toggleSource(cx) {
-    if (!this.isMarkdown || this.text === null) return;
-    this.markdownSource = !this.markdownSource;
-    this.code?.release(); this.code = null;
-    if (this.markdownSource) this.code = this.editor(this.text, "md");
-    cx.notify();
+  close(cx) {
+    this.folderWatch?.cancel?.();
+    this.preview?.close();
+    this.part?.close?.(cx);
   }
 
   rows(prefix, depth, out) {
@@ -533,7 +483,7 @@ export default class Files extends View {
         break;
       case "enter":
         if (current?.entry.dir) this.toggle(current.path, cx);
-        else if (current) this.openEntry(current.path, cx);
+        else if (current) this.show(current.path, cx);
         break;
       default: return;
     }
@@ -567,19 +517,19 @@ export default class Files extends View {
             this.selected = path;
             this.treeFocus.focus();
             if (entry.dir) this.toggle(path, cx);
-            else this.openEntry(path, cx);
+            else this.show(path, cx);
             cx.notify();
           })
           .on_item_secondary_click((path, event) => {
             if (!this.current(context) || !entries.has(path)) return;
             const entry = entries.get(path);
-            const windows = !this.on ? window()?.platform === "windows" : /^(?:[a-z]:[\\/]|\\\\)/i.test(this.root);
-            const canPreview = Boolean(!entry.dir && this.hasPreviewMod);
+            const windows = !this.on ? hostPlatform() === "windows" : /^(?:[a-z]:[\\/]|\\\\)/i.test(this.root);
+            const canPreview = Boolean(!entry.dir);
             const file = stripVerbatim(absolutePath(this.root, path, windows));
             openOverlay({ mod: "files-icons-markdown", kind: "popup", at: event.position,
               width: 210, height: canPreview ? 140 : 72, props: { copyPath: {
                 absolute: absolutePath(this.root, path, windows), relative: path,
-                canPreview, previewFile: file, previewName: entry.name, on: this.on ?? null,
+                canPreview, previewFile: file, on: this.on ?? null,
               } } });
           }))
         .child(Scrollbar.vertical("files-tree").viewport_from_layout().absolute().inset_0()));
@@ -592,6 +542,7 @@ export default class Files extends View {
   }
 
   render(cx) {
+    if (this.part) return this.part.render(cx);
     const popup = props();
     if (popup?.copyPath) {
       const t = theme();
@@ -601,21 +552,8 @@ export default class Files extends View {
         { label: "Copy Relative Path", action: (cx) => { cx.write_to_clipboard(cp.relative); notify({ title: "Relative path copied", level: "success" }); } },
       ];
       if (cp.canPreview) {
-        const launch = (mode) => {
-          const id = previewKey(cp.previewFile, cp.on);
-          const openMap = shared(CRIA_OPEN) ?? {}, movedMap = shared(CRIA_MOVED) ?? {};
-          const alive = new Set(panes().map(p => p.pane));
-          const existing = openMap[id];
-          if (existing && alive.has(existing) && (movedMap[id] ?? cp.previewFile) === cp.previewFile) {
-            run("pane.focus", { pane: existing });
-            return;
-          }
-          const payload = { file: cp.previewFile, on: cp.on };
-          if (mode === "split-right") run("pane.split", { direction: "right", mod: "cria-file-preview", props: payload });
-          else run("tab.new", { name: cp.previewName, mod: "cria-file-preview", props: payload });
-        };
-        items.push({ label: "Open in Preview Tab", action: () => launch("tab") });
-        items.push({ label: "Open in Preview Split", action: () => launch("split-right") });
+        items.push({ label: "Open in Preview Tab", action: cx => this.openInPreview(cp.previewFile, cp.on, "tab", cx) });
+        items.push({ label: "Open in Preview Split", action: cx => this.openInPreview(cp.previewFile, cp.on, "split-right", cx) });
       }
       const runItem = (index, cx) => {
         closeOverlay(popup.overlay);
@@ -639,7 +577,8 @@ export default class Files extends View {
           .on_click((_e, cx) => runItem(index, cx)).child(item.label)));
     }
     if (checking()) return div();
-    if (this.key() !== this.context?.key) {
+    const changed = this.key() !== this.context?.key;
+    if (changed || (this.deferred && !this.loading && this.treeVisible())) {
       // A new folder may need a scroll handle, which GPUI cannot create during render.
       if (!this.pendingRefresh) {
         this.pendingRefresh = cx.timer.after(0, cx => {
@@ -648,41 +587,15 @@ export default class Files extends View {
           cx.notify();
         });
       }
-      return div().size_full();
+      if (changed) return div().size_full();
     }
+    if (this.preview) return this.preview.render(cx);
     const t = theme(), dark = Boolean(settings().dark);
     return v_flex().id("files").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-        .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); this.treeFocus.focus(); cx.notify(); }).child("←")))
         .child(div().font_semibold().child("Files"))
-        .when(this.isMarkdown && this.text !== null && !this.fileError, el => el.child(
-          div().id("files-source").flex_none().cursor_pointer().px(6).py(2).rounded(5).border_1().border_color(t.border).text_size(11).text_color(t.muted)
-            .hover(s => s.bg(t.hover))
-            .on_click((_e, cx) => this.toggleSource(cx))
-            .child(this.markdownSource ? "Preview" : "Source")))
-        .when(Boolean(this.file && this.hasPreviewMod), el => el.child(
-          div().id("files-open-preview").flex_none().cursor_pointer().px(6).py(2).rounded(5).border_1().border_color(t.border).text_size(11).text_color(t.muted)
-            .tooltip("Open in full preview tab (Mermaid, TOC, images, wrap)")
-            .hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => this.openInPreview(this.file, "tab", cx))
-            .child("↗")))
-        .child(h_flex().flex_1().min_w(0).gap(6).justify_end().items_center().text_size(12).text_color(t.dim)
-          .when(Boolean(this.file), el => el.child(image(icon(this.file, false, false, dark)).size(14).flex_none()))
-          .child(div().min_w(0).truncate().child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))))
-      .when(!this.file, el => el.child(this.tree(t, dark)))
-      .when(Boolean(this.file), el => el.child(
-        this.fileError ? div().p(12).text_color(t.dim).child(this.fileError)
-          : this.isMarkdown && !this.markdownSource && this.text !== null ? div().flex_1().min_h(0).px(14).py(10).text_size(13)
-              .child(TextView.markdown(`files-md-${this.file}`, prose(this.text)).scrollable(true).selectable(true)
-                .on_link_click((url, cx) => {
-                  if (/^(?:https?:\/\/|mailto:)/i.test(url)) {
-                    cx.open_url(url);
-                    return;
-                  }
-                  const target = markdownTarget(this.file, url);
-                  if (target) this.show(target, cx);
-                }).size_full())
-              : this.code ? Editor.new(this.code).flex_1().min_h(0)
-                : div().p(12).text_color(t.dim).child("Loading file…")));
+        .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim)
+          .child(this.root?.split(/[\\/]/).pop() ?? "")))
+      .child(this.tree(t, dark));
   }
 }

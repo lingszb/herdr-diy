@@ -237,15 +237,45 @@ def _load_claude_projects(session_ids, home: Path):
     return result
 
 
+def _find_codex_state_db(home: Path):
+    codex_dir = home / '.codex'
+    preferred = codex_dir / 'state_5.sqlite'
+    try:
+        if preferred.is_file():
+            return preferred
+    except OSError:
+        pass
+    try:
+        if not codex_dir.is_dir():
+            return None
+    except OSError:
+        return None
+    candidates = []
+    version_re = re.compile(r'^state_(\d+)\.sqlite$')
+    try:
+        for entry in codex_dir.iterdir():
+            match = version_re.match(entry.name)
+            if not match:
+                continue
+            try:
+                if entry.is_file():
+                    candidates.append((int(match.group(1)), entry))
+            except OSError:
+                continue
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
 def _load_codex_projects(session_ids, home: Path):
     wanted = sorted({sid for sid in session_ids if _valid_codex_id(sid)})
     if not wanted:
         return {}
-    db_path = home / '.codex' / 'state_5.sqlite'
-    try:
-        if not db_path.is_file():
-            return {}
-    except OSError:
+    db_path = _find_codex_state_db(home)
+    if db_path is None:
         return {}
     conn = None
     try:

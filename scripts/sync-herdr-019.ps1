@@ -112,6 +112,7 @@ $existing = @(
 $helpers = @(
     'mods/better-sidebar/views/toast.js'
     'mods/better-sidebar/views/agent-icons.js'
+    'mods/better-sidebar/views/find-node.js'
     'mods/better-sidebar/views/messages.js'
     'mods/better-sidebar/transport.js'
     'mods/better-sidebar/agent_history.py'
@@ -163,6 +164,11 @@ $helpers = @(
     'mods/git-panel/icons/agents/gemini.svg'
     'mods/git-panel/icons/agents/openclaw.svg'
 )
+# The Files mod imports its viewers locally. Back up and sync the whole runtime, including nested assets.
+$previewRoot = Join-Path $source 'mods/files-icons-markdown/preview'
+$helpers += @(Get-ChildItem -LiteralPath $previewRoot -Recurse -File -ErrorAction Stop |
+    Where-Object { $_.Extension -in '.js', '.svg' -or $_.Name -in 'NOTICE', 'LICENSE', 'beautiful-mermaid.LICENSES.txt' } |
+    ForEach-Object { [IO.Path]::GetRelativePath($source, $_.FullName) })
 # Update only the upstream metadata fields. Keep installed settings and overlay sizes.
 $metadata = @{}
 foreach ($name in 'better-sidebar', 'better-changes', 'git-panel') {

@@ -92,6 +92,12 @@ class BetterChanges extends View {
     this.stopWatching();
   }
 
+  // A hidden sidebar retains its timers and folder watch. Diff tabs have
+  // their own repository and must continue to follow selection and writes.
+  sidebarHidden() {
+    return this.mode === "sidebar" && Boolean(panelCommands(layout(), "better-changes", false)?.length);
+  }
+
   // `mod.open:better-changes` from a key. `<mod>.<command>` can't reach a hidden
   // panel, so a copy opens as an overlay for a moment and acts on the layout.
   runPanelKey(overlay, cx) {
@@ -176,6 +182,7 @@ class BetterChanges extends View {
   }
 
   follow(cx) {
+    if (this.deferredRefresh) return;
     const style = shared("better-changes.diff-layout");
     if (style && style !== this.diffLayout) {
       this.diffLayout = style;

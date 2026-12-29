@@ -40,7 +40,7 @@ import sys
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
-EXPECTED_USER_VERSION = 31
+EXPECTED_USER_VERSION = 32
 DEFAULT_DB_RELATIVE = ('.cc-switch', 'cc-switch.db')
 TOP_MODELS_LIMIT = 10
 RECENT_LOGS_LIMIT = 40
@@ -529,6 +529,7 @@ def _load_recent_logs(conn, params, where, app_filters=None):
     selected_columns = RECENT_LOG_COLUMNS + (('duration_ms',) if has_duration else ())
     _require_columns('proxy_request_logs', selected_columns)
     selected = ', '.join(selected_columns)
+    order_by = 'created_at DESC, request_id DESC' if 'request_id' in columns else 'created_at DESC'
     clause = list(where)
     query_params = list(params)
     if app_filters:
@@ -537,7 +538,7 @@ def _load_recent_logs(conn, params, where, app_filters=None):
         query_params.extend(app_filters)
     sql = (
         'SELECT ' + selected + ' FROM proxy_request_logs WHERE ' + ' AND '.join(clause) +
-        ' ORDER BY created_at DESC, request_id DESC LIMIT ' + str(RECENT_LOGS_LIMIT + 1)
+        ' ORDER BY ' + order_by + ' LIMIT ' + str(RECENT_LOGS_LIMIT + 1)
     )
     try:
         rows = conn.execute(sql, query_params).fetchall()
@@ -675,11 +676,17 @@ def _collect(conn, path, window, start, end_date, generated_at, fingerprint, app
     status = 'ok'
     reason = None
     warnings = []
-    if user_version != EXPECTED_USER_VERSION:
+    if user_version < EXPECTED_USER_VERSION:
         status = 'degraded'
         reason = 'user_version_mismatch'
         warnings.append(
             'user_version_mismatch: expected %d, got %d'
+            % (EXPECTED_USER_VERSION, user_version)
+        )
+    elif user_version > EXPECTED_USER_VERSION:
+        # Newer DB versions are accepted as ok when REQUIRED_COLUMNS match.
+        warnings.append(
+            'user_version_newer: expected %d, got %d'
             % (EXPECTED_USER_VERSION, user_version)
         )
 

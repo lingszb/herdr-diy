@@ -180,7 +180,7 @@ const AGENT_APP_ALIASES = {
   "claude-desktop": ["claude-desktop", "claude desktop"],
   codex: ["codex", "codex-cli", "codex cli"],
   gemini: ["gemini", "gemini-cli", "gemini cli"],
-  grokbuild: ["grokbuild", "grok-build", "grok build", "grokbuild-cli"],
+  grokbuild: ["grok", "grokbuild", "grok-build", "grok build", "grokbuild-cli"],
   opencode: ["opencode", "open-code", "open code"],
   openclaw: ["openclaw", "open-claw", "open claw"],
   hermes: ["hermes", "hermes-cli"],
@@ -257,7 +257,9 @@ export function detectTerminalApp(term) {
     term.report?.program,
     term.status?.app,
     term.app,
+    term.agent,
     term.template,
+    program,
     program?.key,
     program?.id,
     program?.name,
@@ -1090,7 +1092,7 @@ export function scanLiveA2A(readRows, liveTerminals = [], existing = [], now = D
 function canonicalParty(id, label, byName) {
   const raw = String(id ?? "").trim();
   if (!raw) return "unknown";
-  if (ADDR_RE.test(raw)) return raw;
+  if (raw === "You" || ADDR_RE.test(raw)) return raw;
   if (label && byName.has(label.toLowerCase())) return byName.get(label.toLowerCase());
   return byName.get(raw.toLowerCase()) || raw;
 }

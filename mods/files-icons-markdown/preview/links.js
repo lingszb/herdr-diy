@@ -15,7 +15,7 @@ function absolute(from, path) {
   return path.startsWith("/") ? (base.match(/^[a-z]:|^\/\/[^/]+\/[^/]+/i)?.[0] ?? "") + path : inside;
 }
 
-export function resolveLink(from, href) {
+export function resolveLink(from, href, root) {
   const link = String(href ?? "").trim();
   if (!link) return { error: "Empty link" };
   if (link.startsWith("#")) return { anchor: link.slice(1) };
@@ -31,7 +31,14 @@ export function resolveLink(from, href) {
   if (fileUrl && windows) path = path.replace(/^\/(?=[a-z]:[\\/])/i, "");
   if (fileUrl && !path.startsWith("/") && !DRIVE.test(path)) path = `//${path}`; // file://host/…
   if (windows) path = path.replaceAll("\\", "/");
+  if (root && (fileUrl || /^[\\/]/.test(path) || DRIVE.test(path))) return { error: "Use a relative path within Files" };
   const file = normalize(absolute(from, path));
+  if (root) {
+    const prefix = normalize(root).replace(/\/$/, "") + "/";
+    if (!(windows ? file.toLowerCase().startsWith(prefix.toLowerCase()) : file.startsWith(prefix))) {
+      return { error: "Link outside the Files folder" };
+    }
+  }
   // Images load on open, and Windows answers a share with the person's credentials. macOS
   // and Linux reach the host behind /net/<host> (and macOS /Network/Servers/<host>) when
   // the automounter is on.

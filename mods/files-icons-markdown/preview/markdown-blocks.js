@@ -23,6 +23,8 @@ export const slugify = (title) => title.toLowerCase().replace(/[`*_~]|<[^>]*>/g,
   .replace(/[^\p{L}\p{N}\s-]/gu, "").trim().replace(/\s/g, "-");
 
 export function splitBlocks(text) {
+  // Keep frontmatter in the source editor, outside the rendered document.
+  text = text.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, "");
   const blocks = [], seen = {};
   let buffer = "", heading = null, fence = null, mermaid = null;
   const flush = () => { if (buffer.trim() || heading) blocks.push(heading ? { text: buffer, heading } : { text: buffer }); buffer = ""; heading = null; };

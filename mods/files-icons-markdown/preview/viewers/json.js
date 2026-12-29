@@ -6,7 +6,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, v_virtual_list, Scrollbar } from "gpui-base";
 import { theme, settings } from "herdr";
 import { flatten, containers, toggleDeep } from "../json-tree.js";
-import { readText, codeState, codeView } from "./text.js";
+import { readLongText, codeState, codeView } from "./text.js";
 import { rawToggle, iconButton, wrapButton } from "./controls.js";
 
 const ROW = 24;
@@ -17,9 +17,10 @@ const refresh = (state) => { state.rows = flatten(state.value, state.expanded); 
 export default {
   id: "json",
   async load(file, env, previous) {
-    const text = await readText(file, env.on);
+    const { text, cut } = await readLongText(file, env.on);
+    if (cut) return { text, raw: true, editor: codeState(text, "json"), error: "Large JSON · source preview only" };
     let value, error = null;
-    try { value = JSON.parse(text); } catch (e) { error = String(e?.message ?? e); }
+    try { value = JSON.parse(text); } catch (e) { error = "Invalid JSON: " + String(e?.message ?? e); }
     const raw = Boolean(error) || (previous?.raw ?? false);
     const state = { text, value, error, raw, editor: raw ? codeState(text, "json") : null, all: error ? new Set() : containers(value),
       expanded: previous?.expanded ?? (error ? new Set() : containers(value, 1)), alt: false, id: `cria-file-preview-json-${++views}` };
@@ -30,7 +31,7 @@ export default {
   toolbar(state) {
     const t = theme();
     if (state.error) return h_flex().gap(6).items_center()
-      .child(div().max_w(420).truncate().text_size(12).text_color(t.ansi1).child(`Invalid JSON: ${state.error}`))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.ansi1).tooltip(state.error).child(state.error))
       .child(wrapButton(state));
     const open = [...state.all].every((p) => state.expanded.has(p));
     return h_flex().gap(6).items_center()

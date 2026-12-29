@@ -5,17 +5,18 @@ import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 
-import { viewerFor } from "../mods/cria-file-preview/kinds.js";
-import { splitBlocks } from "../mods/cria-file-preview/markdown-blocks.js";
+import { viewerFor } from "../mods/files-icons-markdown/preview/kinds.js";
+import { splitBlocks } from "../mods/files-icons-markdown/preview/markdown-blocks.js";
 import {
+  diagramSource,
   flattenMermaidSvg,
   mermaidColors,
   mermaidKey,
   mermaidSourceFits,
   readMermaidSvgSize,
   utf8ByteLength,
-} from "../mods/cria-file-preview/mermaid-svg.js";
-import { renderMermaidSVG } from "../mods/cria-file-preview/vendor/beautiful-mermaid.js";
+} from "../mods/files-icons-markdown/preview/mermaid-svg.js";
+import { renderMermaidSVG } from "../mods/files-icons-markdown/preview/vendor/beautiful-mermaid.js";
 import {
   PYTHON_SQLITE,
   columnWidthsFor,
@@ -28,7 +29,17 @@ import {
   isDatabaseExt,
   parseDuckdbJson,
   quoteIdent,
-} from "../mods/cria-file-preview/database.js";
+} from "../mods/files-icons-markdown/preview/database.js";
+
+test("compact Mermaid arrows connect nodes without changing labels or sequence diagrams", () => {
+  const source = 'graph LR\nA-->B-->C["a-->b"]';
+  const prepared = diagramSource(source);
+  assert.equal(prepared, 'graph LR\nA -->B -->C["a-->b"]');
+  const svg = renderMermaidSVG(prepared);
+  assert.match(svg, /data-id="B"/);
+  assert.match(svg, /data-id="C"/);
+  assert.equal(diagramSource("sequenceDiagram\nA-->>B: hi"), "sequenceDiagram\nA-->>B: hi");
+});
 
 test("kinds.js routes extended formats correctly", () => {
   assert.equal(viewerFor("README.md"), "markdown");

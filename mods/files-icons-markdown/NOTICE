@@ -7,5 +7,5 @@ Both derive from Herdr App's Files mod (Apache-2.0; see LICENSE).
 Material Icon Theme icons retain their MIT license (LICENSE-material-icon-theme.txt).
 Local modifications combine colored icons with inline read-only Markdown and source switching,
 retain Windows path handling and context guards, isolate assets under files-icons-markdown,
-and omit image caching and the optional external Markdown Browser menu.
+and integrate the Files preview engine (see preview/NOTICE and preview/LICENSE).
 cybertron288 additions are MIT licensed; see LICENSE-cybertron288.txt.

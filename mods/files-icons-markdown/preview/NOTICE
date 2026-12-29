@@ -16,5 +16,4 @@ Local Herdr DIY modifications:
 - Added read-only SQLite / DuckDB database preview (.sqlite, .sqlite3, .db, .db3,
   .s3db, .duckdb) using Python stdlib sqlite3 (read-only URI) and DuckDB CLI (-readonly -json),
   with magic-byte engine detection.
-- Kept mod.json at { "place": "none" } so Herdr-DIY.json requires no layout changes
-  and removing mods/cria-file-preview/ cleanly falls back to files-icons-markdown.
+- Unified Files inline, tab and split previews under files-icons-markdown/preview.

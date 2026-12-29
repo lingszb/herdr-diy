@@ -1,8 +1,9 @@
+import { hostPlatform } from "../host.js";
 // Read-only SQLite / DuckDB database viewer: tables/views list on the left,
 // paginated data grid and schema/CREATE SQL on the right.
 import { div } from "gpui-kit";
 import { v_flex, h_flex, v_virtual_list, Scrollbar } from "gpui-base";
-import { exec, theme, settings, window } from "herdr";
+import { exec, theme, settings } from "herdr";
 import { extension } from "../kinds.js";
 import { native } from "../paths.js";
 import { systemOf } from "../system.js";
@@ -134,7 +135,7 @@ function tableKey(t) {
 export default {
   id: "database",
   async load(file, env, previous) {
-    const system = systemOf(window()?.platform, env.on, settings()?.wsl);
+    const system = systemOf(hostPlatform(), env.on, settings()?.wsl);
     const { engine, tables } = await loadTables(file, system, env.on);
     const prevKey = previous?.selected ? tableKey(previous.selected) : null;
     const selected = tables.find((t) => tableKey(t) === prevKey) ?? tables[0] ?? null;
@@ -204,7 +205,7 @@ export default {
         .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => this.reloadTable(state, env, cx, state.selected, state.page + delta)))
         .child(label);
-    return h_flex().gap(8).items_center().text_size(12).text_color(t.dim)
+    return h_flex().flex_wrap().gap(8).items_center().text_size(12).text_color(t.dim)
       .child(div().px(6).py(2).rounded(5).bg(t.chrome).text_size(11).text_color(t.muted).tooltip("Read-only database preview").child(`${engineLabel} · RO`))
       .when(Boolean(state.selected && state.tab === "data" && total !== null && total !== undefined), (el) =>
         el.child(div().child(`${total.toLocaleString()} rows · ${state.data?.columns?.length ?? 0} cols`)))
@@ -247,7 +248,12 @@ export default {
     } else if (!state.data) {
       content = div().p(16).text_color(t.dim).child(state.busy ? "Loading table…" : "Select a table");
     } else if (state.tab === "schema") {
-      const colRow = (c, i) => h_flex().h(26).px(12).gap(12).items_center().when(i % 2 === 1, (el) => el.bg(t.surface))
+      const colRow = (c, i) => env.compact
+        ? v_flex().px(10).py(6).gap(3).when(i % 2 === 1, el => el.bg(t.surface))
+          .child(div().font_medium().child(c.name))
+          .child(div().text_color(t.dim).child([c.type || "ANY", c.pk ? "PK" : "", c.notnull ? "NOT NULL" : "nullable",
+            c.dflt != null ? "Default " + c.dflt : ""].filter(Boolean).join(" · ")))
+        : h_flex().h(26).px(12).gap(12).items_center().when(i % 2 === 1, (el) => el.bg(t.surface))
         .child(div().w(180).flex_none().truncate().font_medium().child(c.name))
         .child(div().w(130).flex_none().truncate().text_color(t.ansi4).child(c.type || "ANY"))
         .child(div().w(68).flex_none().text_color(c.pk ? t.ansi3 : t.dim).child(c.pk ? "PK" : ""))
@@ -256,12 +262,12 @@ export default {
       content = v_flex().id(`${state.id}-schema`).flex_1().min_h(0).overflow_y_scrollbar().p(14).gap(14)
         .font_family(settings().font_family ?? "JetBrains Mono").text_size(12.5)
         .child(v_flex().rounded(8).overflow_hidden().border_1().border_color(t.border)
-          .child(h_flex().h(28).px(12).gap(12).items_center().bg(t.chrome).border_b(1).border_color(t.border).font_semibold().text_size(11.5).text_color(t.muted)
+          .when(!env.compact, el => el.child(h_flex().h(28).px(12).gap(12).items_center().bg(t.chrome).border_b(1).border_color(t.border).font_semibold().text_size(11.5).text_color(t.muted)
             .child(div().w(180).flex_none().child("Column"))
             .child(div().w(130).flex_none().child("Type"))
             .child(div().w(68).flex_none().child("Key"))
             .child(div().w(80).flex_none().child("Null"))
-            .child(div().flex_1().min_w(0).child("Default")))
+            .child(div().flex_1().min_w(0).child("Default"))))
           .children(state.data.columns.map(colRow)))
         .when(state.data.indexes.length > 0, (el) => el.child(v_flex().gap(6)
           .child(div().text_size(11.5).font_semibold().text_color(t.muted).child(`Indexes (${state.data.indexes.length})`))
@@ -298,6 +304,7 @@ export default {
         .when(rows.length > 0, (el) => el.child(Scrollbar.vertical(listId).viewport_from_layout().absolute().inset_0()));
     }
 
+    if (env.compact) return v_flex().flex_1().min_h(0).child(sidebar.w_full().h(104)).child(content);
     return h_flex().flex_1().min_h(0).child(sidebar).child(v_flex().flex_1().min_w(0).min_h(0).child(content));
   },
 

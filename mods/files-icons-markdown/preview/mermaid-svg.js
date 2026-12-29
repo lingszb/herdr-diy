@@ -1,7 +1,7 @@
 // Pure helpers for Mermaid SVG rendering (adapted from werlang/herdr-file-editor, MIT).
 // See NOTICE and vendor/beautiful-mermaid.LICENSES.txt.
 
-export const MERMAID_RENDER_VERSION = "beautiful-mermaid@1.1.3/2";
+export const MERMAID_RENDER_VERSION = "beautiful-mermaid@1.1.3/3";
 
 const MAX_SOURCE_CHARS = 20_000;
 const MAX_SOURCE_LINES = 250;
@@ -32,6 +32,14 @@ export function mermaidColors(t) {
   if (t?.accent) colors.accent = t.accent;
   if (t?.muted) colors.muted = t.muted;
   return colors;
+}
+
+// The bundled parser consumes trailing dashes as part of a bare flowchart ID.
+// Leave quoted text, shape labels, comments and other diagram grammars alone.
+export function diagramSource(source) {
+  if (!/^(?:\s*%%[^\n]*\n)*\s*(?:graph|flowchart)\b/i.test(source)) return source;
+  return source.replace(/%%[^\n]*|"[^"\n]*"|\[[^\]\n]*\]|\([^)\n]*\)|\{[^}\n]*\}|[\w](?=-->)/g,
+    token => token.length === 1 ? token + " " : token);
 }
 
 export function mermaidKey(source, colors) {

@@ -548,6 +548,23 @@ test("messages sent by You render the user.svg avatar instead of a generic dot",
   assert.equal(text(icon).includes("•"), false);
 });
 
+test("thread title, bubble and timeline preserve You and the Core agent avatar", () => {
+  const message = { source: "diy", session: "journal", id: "local", kind: "submitted",
+    sender: "You", recipient: "t11w", time: 1000, text: "hello" };
+  const { mod } = harness({ records: [message], liveTerms: [{ address: "t11w", agent: "grok" }] });
+  mod.render();
+  const t = new Proxy({}, { get: (_, k) => String(k) });
+  const thread = { id: "You ↔ t11w", parties: ["You", "t11w"], records: [message],
+    files: [], reviewCount: 0, spawnCount: 0, lastTime: 1000 };
+  const card = mod.threadCard(thread, 0, t);
+  const users = node => findAll(node, n => n?.props?.svg === "mods/better-sidebar/icons/user.svg");
+  assert.equal(users(card.nodes[1]).length, 1);
+  for (const node of [card.nodes[0], mod.card(message, 0, t)]) {
+    assert.equal(users(node).length, 1);
+    assert.deepEqual(glyphs(node).map(g => g.props.glyphApp), ["grokbuild"]);
+  }
+});
+
 test("parent agents under a shell are detected from foreground/report metadata or agents()", () => {
   const pwshLead = {
     address: "t1", name: "lead", state: "live", argv: ["pwsh.exe"],

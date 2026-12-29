@@ -16,7 +16,7 @@ export function segmented(options) {
 /** "<view> | Raw": state.raw switches to the file's source, made once into state.editor. */
 export const rawToggle = (state, view, language) => segmented([
   ["view", view, !state.raw, () => { state.raw = false; }],
-  ["raw", "Raw", state.raw, () => { state.raw = true; if (!state.editor) state.editor = codeState(state.text, language); }],
+  ["raw", language === "markdown" ? "Source" : "Raw", state.raw, () => { state.raw = true; if (!state.editor) state.editor = codeState(state.text, language); }],
 ]);
 
 /** Wrap lines, for a view showing state.editor. */
@@ -28,5 +28,5 @@ export function iconButton(id, icon, tip, on, run) {
   const t = theme();
   return div().id(`cria-file-preview-${id}`).size(28).flex().items_center().justify_center().rounded(7).cursor_pointer()
     .bg(on ? t.raised : t.chrome).text_color(on ? t.foreground : t.muted).hover((s) => s.text_color(t.foreground))
-    .tooltip(tip).on_click((_e, cx) => { run(); cx.notify(); }).child(svg(`mods/cria-file-preview/${icon}.svg`).size(14));
+    .tooltip(tip).on_click((_e, cx) => { run(); cx.notify(); }).child(svg(`mods/files-icons-markdown/preview/${icon}.svg`).size(14));
 }

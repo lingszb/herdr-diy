@@ -29,14 +29,35 @@ const context = vm.createContext({
     }
   },
 });
+// Exercise Files and its real preview lifecycle with only host services stubbed.
+function loadPreview(name, names) {
+  const src = fs.readFileSync(path.join(mod, 'preview', name + '.js'), 'utf8')
+    .replace(/^import .*;\r?\n/gm, '').replace('export default {', 'const viewer = {').replace(/^export /gm, '');
+  return vm.runInContext('(() => {\n' + src + '\nreturn { ' + names + ' }; })()', context, { filename: name });
+}
+Object.assign(context, {
+  localStorage: { getItem: () => null }, watchFolder: async () => [],
+  programs: () => ({ bytes: () => ['size', []] }), MermaidDiagrams: class { close() {} },
+});
+for (const [file, names] of Object.entries({
+  paths: 'normalize, dirname, native, localPath, changedFile, samePath, isWindows',
+  host: 'hostPlatform', system: 'systemOf', kinds: 'basename, viewerFor, languageOf, extension',
+  'text-file': 'GONE, withoutBom, readFailure, tooLong, wholeLines',
+  'viewers/text': 'codeState, readLongText, readText', 'markdown-blocks': 'splitBlocks',
+  'viewers/controls': 'rawToggle', links: 'resolveLink',
+  'open-file': 'OPEN, MOVED, openCommand, shownIn, previewId',
+})) Object.assign(context, loadPreview(file, names));
+context.VIEWERS = Object.fromEntries(['code', 'markdown'].map(id => [id, loadPreview('viewers/' + id, 'viewer').viewer]));
+context.loadViewer = async id => context.VIEWERS[id];
+Object.assign(context, loadPreview('preview', 'Preview'));
 let source = fs.readFileSync(path.join(mod, 'main.js'), 'utf8').replace(/^import .*;\r?\n/gm, '');
 const icons = fs.readFileSync(path.join(mod, 'icons.js'), 'utf8').replace('export default', 'globalThis.ICONS =');
 vm.runInContext(icons, context);
 const scan = fs.readFileSync(path.join(mod, 'repo-status.js'), 'utf8').replace(/^import .*;\r?\n/gm, '').replace(/^export /gm, '');
 vm.runInContext(scan, context);
-vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, prose, directory, watchPath, absolutePath, markdownTarget, isRichPreview, stripVerbatim, previewKey, WINDOWS_DIRECTORY };', context);
-const { Files, icon, prose, directory, watchPath, absolutePath, markdownTarget, isRichPreview, stripVerbatim, previewKey, WINDOWS_DIRECTORY } = context.api;
-const cx = { spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
+vm.runInContext(source.replace('export default class Files', 'class Files') + '\nglobalThis.api = { Files, icon, directory, watchPath, absolutePath, stripVerbatim, WINDOWS_DIRECTORY };', context);
+const { Files, icon, directory, watchPath, absolutePath, stripVerbatim, WINDOWS_DIRECTORY } = context.api;
+const cx = { timer: { after() {} }, spawn(fn) { tasks.push(fn(cx)); }, notify() {} };
 async function flush() { await Promise.all(tasks.splice(0)); }
 function view() {
   const value = new Files();
@@ -48,16 +69,21 @@ function view() {
   return value;
 }
 (async () => {
-  assert.equal(prose('---\r\ntitle: test\r\n---\r\n# Heading'), '# Heading');
+  const currentWindow = context.window;
+  context.window = () => null;
+  assert.equal(context.hostPlatform(), 'windows', 'restored previews use Windows commands before the first frame');
+  context.window = currentWindow;
+  assert.equal(context.splitBlocks('---\r\ntitle: test\r\n---\r\n# Heading')[0].heading.title, 'Heading');
   assert.equal(watchPath('\\\\?\\D:\\中文\\README.md', null), 'd:/中文/readme.md');
   assert.equal(watchPath('\\\\?\\UNC\\server\\Share\\说明.md', null), '//server/share/说明.md');
   assert.equal(watchPath('/repo/README.md', 'linux'), '/repo/README.md');
   assert.equal(absolutePath('C:\\', '中文 File.md', true), 'C:\\中文 File.md');
   assert.equal(absolutePath('\\\\server\\share\\', 'docs/File.md', true), '\\\\server\\share\\docs\\File.md');
   assert.equal(absolutePath('/repo/', 'Docs/ReadMe.md', false), '/repo/Docs/ReadMe.md');
-  assert.equal(markdownTarget('docs/intro.md', '../%E4%B8%AD%E6%96%87.md#heading'), '中文.md');
+  const link = href => context.resolveLink('/root/docs/intro.md', href, '/root').file;
+  assert.equal(link('../%E4%B8%AD%E6%96%87.md#heading'), '/root/中文.md');
   for (const path of ['../../outside.md', '%2Fetc/passwd', 'file:///outside.md', '#heading', '%ZZ']) {
-    assert.equal(markdownTarget('docs/intro.md', path), null, path);
+    assert.equal(link(path), undefined, path);
   }
   const folders = view();
   const { focused, panes, spaces } = context;
@@ -88,6 +114,35 @@ function view() {
   assert.equal(callbacks.length, 1);
   callbacks[0](cx);
   assert.equal(refreshes, 1);
+  // An inactive stack stays alive. A save burst should cause one refresh on return.
+  const stack = { type: 'stack', active: 'changes', children: [
+    { id: 'files', content: { mod: 'files-icons-markdown' } }, { id: 'changes' },
+  ] };
+  context.layout = () => stack;
+  const watched = view();
+  watched.folders = new Set();
+  watched.dirtyFolders = new Set();
+  let saves = 20, scans = 0;
+  context.watchFolder = async () => saves-- > 0 ? [cwd + '/a.md'] : [];
+  watched.refresh = () => { watched.deferred = false; scans++; };
+  watched.watch(cwd, cx);
+  await flush();
+  assert.equal(scans, 0);
+  assert.equal(watched.deferred, true);
+  assert.equal(watched.watched, null);
+  stack.active = 'files';
+  stack.hidden = true;
+  assert.equal(watched.treeVisible(), false);
+  stack.hidden = false;
+  const el = new Proxy({}, { get: () => () => el });
+  Object.assign(context, { div: () => el, v_flex: () => el, h_flex: () => el });
+  watched.tree = () => el;
+  watched.render(renderCx);
+  watched.render(renderCx);
+  assert.equal(callbacks.length, 2);
+  callbacks[1](cx);
+  assert.equal(scans, 1);
+  context.watchFolder = async () => [];
   const keyboard = view();
   const visible = [
     { path: 'docs', entry: { dir: true }, depth: 0, open: true },
@@ -172,67 +227,68 @@ assert not is_directory(junction(os.path.join(sys.argv[1], "no-such-directory"))
   await removed.loadFolder('docs', removed.context);
   assert.equal(removed.folders.has('docs'), false);
   assert.equal(removed.entries.get('').length, 0);
+  context.exec = async () => ({ code: 0, stdout: '12' });
   const v = view();
-  v.show('a.md', cx); v.show('b.ts', cx); v.show('a.md', cx);
+  const show = async name => { v.show(name, cx); await new Promise(setImmediate); };
+  v.show('skip.md', cx); v.show(null);
+  await flush();
+  assert.equal(reads.length, 0, 'closed before import completed');
+  await show('a.md'); await show('b.ts'); await show('a.md');
   const [oldA, b, newA] = reads.splice(0);
   newA('# Current'); oldA('# Stale'); b('stale code');
   await flush();
-  assert.equal(v.text, '# Current', 'A → B → A must not display the first A read');
-  assert.equal(v.code, null);
-  v.toggleSource(cx);
-  assert.equal(v.code.value, '# Current'); assert.equal(v.code.readonly, true);
-  const editor = v.code;
-  v.toggleSource(cx);
-  assert(editor.released); assert.equal(v.markdownSource, false);
-  v.show('a.md', cx); reads.shift()(null); await flush();
-  assert.equal(v.text, null); assert.match(v.fileError, /no longer/);
-  v.show('binary.md', cx); reads.shift()('a\0b'); await flush();
-  assert.match(v.fileError, /Binary/);
-  v.show('APP.TS', cx); reads.shift()('const answer = 42'); await flush();
-  assert.equal(v.code.language, 'js'); assert.equal(v.code.readonly, true);
-  v.show('late.md', cx); v.show(null); reads.shift()('# Late'); await flush();
-  assert.equal(v.file, null); assert.equal(v.text, null);
-  v.show('remote.md', cx); v.context = { key: 'another space' }; reads.shift()('# Wrong space'); await flush();
-  assert.equal(v.text, null);
-  // Preview bridge: rich formats open in cria-file-preview when installed, fall back inline otherwise.
-  for (const name of ['doc.pdf', 'data.csv', 'a.tsv', 'cfg.json', 'pic.png', 'pic.svg', 'd.mmd', 'g.mermaid', 'a.sqlite', 'a.sqlite3', 'a.db', 'a.duckdb']) {
-    assert.equal(isRichPreview(name), true, name);
-  }
-  for (const name of ['README.md', 'index.ts', 'notes.txt']) {
-    assert.equal(isRichPreview(name), false, name);
-  }
+  assert.equal(v.preview.state.text, '# Current', 'late reads cannot replace the active preview');
+  v.preview.state.raw = true;
+  v.preview.show(v.preview.file, cx, true);
+  reads.shift()('# Updated'); await flush();
+  const editor = v.preview.state.editor;
+  assert.equal(editor.value, '# Updated'); assert.equal(editor.readonly, true);
+  await show('a.md'); reads.shift()(null); await flush();
+  assert(editor.released); assert.match(v.preview.error, /no longer/);
+  await show('binary.md'); reads.shift()('a\0b'); await flush();
+  assert.match(v.preview.error, /Binary/);
+  await show('APP.TS'); reads.shift()('const answer = 42'); await flush();
+  assert.equal(v.preview.state.editor.language, 'js'); assert.equal(v.preview.state.editor.readonly, true);
+  await show('late.md');
+  const closed = v.preview;
+  v.show(null); reads.shift()('# Late'); await flush();
+  assert.equal(v.file, null); assert.equal(closed.state, null);
   assert.equal(stripVerbatim('\\\\?\\D:\\code\\a.pdf'), 'D:\\code\\a.pdf');
   assert.equal(stripVerbatim('\\\\?\\UNC\\srv\\share\\a.pdf'), '\\\\srv\\share\\a.pdf');
-  assert.equal(previewKey('D:\\a.pdf', null), ':D:\\a.pdf');
   const calls = [];
-  const origRun = context.run, origShared = context.shared, origPanes = context.panes;
   context.run = (cmd, args) => calls.push([cmd, args]);
   context.shared = () => null;
   context.panes = () => [];
-  const bridge = view();
-  bridge.hasPreviewMod = true;
-  bridge.openEntry('report.pdf', cx);
+  for (const id of ['pdf', 'table', 'json', 'image', 'mermaid', 'database']) {
+    context.VIEWERS[id] = { id, load: async file => ({ file }) };
+  }
+  for (const name of ['doc.pdf', 'data.csv', 'a.tsv', 'cfg.json', 'pic.png', 'pic.svg', 'd.mmd', 'g.mermaid', 'a.sqlite', 'a.sqlite3', 'a.db', 'a.duckdb']) {
+    v.show(name, cx); await flush();
+    assert.equal(v.preview.state.file, path.join(cwd, name));
+    assert.equal(calls.length, 0, name + ' opens inline');
+  }
+  await show('notes.md'); reads.shift()('# Inline'); await flush();
+  assert.equal(v.preview.state.text, '# Inline');
+  assert.equal(calls.length, 0);
+  const file = path.join(cwd, 'report.pdf');
+  v.preview.navigate(file, cx); await flush();
+  v.preview.inline.expand(cx);
   assert.equal(calls.length, 1);
   assert.equal(calls[0][0], 'tab.new');
-  assert.equal(calls[0][1].mod, 'cria-file-preview');
-  assert.equal(calls[0][1].props.file, path.join(cwd, 'report.pdf'));
-  // Reuse existing live preview pane instead of duplicating a tab.
-  context.shared = key => key === 'cria-file-preview.open' ? { [previewKey(path.join(cwd, 'report.pdf'), null)]: 'pane-9' } : null;
-  context.panes = () => [{ pane: 'pane-9', mod: 'cria-file-preview' }];
-  bridge.openEntry('report.pdf', cx);
+  assert.equal(calls[0][1].mod, 'files-icons-markdown');
+  assert.equal(calls[0][1].props.part, 'preview');
+  assert.equal(calls[0][1].props.file, file);
+  context.shared = key => key === context.OPEN ? { [context.previewId(file, null)]: 'pane-9' } : null;
+  context.panes = () => [{ pane: 'pane-9', mod: 'files-icons-markdown' }];
+  v.preview.inline.expand(cx);
   assert.equal(calls[1][0], 'pane.focus');
   assert.equal(calls[1][1].pane, 'pane-9');
-  // Markdown stays inline even when cria-file-preview is installed.
-  bridge.openEntry('notes.md', cx);
-  assert.equal(bridge.file, 'notes.md');
-  reads.shift()('# Inline'); await flush();
-  assert.equal(bridge.text, '# Inline');
-  // Without cria-file-preview, rich formats fall back cleanly to inline read.
-  bridge.hasPreviewMod = false;
-  bridge.openEntry('data.json', cx);
-  assert.equal(bridge.file, 'data.json');
-  reads.shift()('{"ok":true}'); await flush();
-  assert.equal(bridge.code.value, '{"ok":true}');
-  Object.assign(context, { run: origRun, shared: origShared, panes: origPanes });
-  console.log('PASS: icon assets, Windows Unicode paths, Markdown/source, preview bridge, read races, binary/missing files, context isolation, code preview');
+  v.preview.back(cx); await new Promise(setImmediate); reads.shift()('# Back'); await flush();
+  assert.equal(v.preview.state.text, '# Back');
+  let focusedTree = false;
+  v.treeFocus = { focus: () => { focusedTree = true; } };
+  v.preview.inline.back(cx);
+  assert.equal(v.preview, null);
+  assert.equal(focusedTree, true);
+  console.log('PASS: Files icons, paths, inline viewers, navigation, tab reuse, reload, read races, binary/missing files');
 })().catch(error => { console.error(error); process.exitCode = 1; });

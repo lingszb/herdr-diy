@@ -76,7 +76,6 @@ export class Spaces {
   init(_props, cx) {
     this.prObserver = new PRStatusObserver();
     this.settings = DEFAULT_SETTINGS;
-    this.applySettings(cx);
     // Repository caches are keyed by [machine, folder], so equal paths on
     // different machines cannot share Git or PR state. null means not a repo.
     this.git = Object.create(null);
@@ -130,6 +129,7 @@ export class Spaces {
     }
     // A check loads the mod once and nothing more: no helpers, no timers, no Git.
     if (checking()) return;
+    this.applySettings(cx);
     this.refreshMachines(cx);
     cx.timer.every(15000, (cx) => this.refreshMachines(cx));
     // A Git read runs on another machine a process there: only when its answer

@@ -11,7 +11,7 @@ import { div, image } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
 import { theme, notify } from "herdr";
 import { resolveLink } from "../links.js";
-import { readText, codeState, codeView } from "./text.js";
+import { readLongText, codeState, codeView } from "./text.js";
 import { rawToggle, iconButton, wrapButton } from "./controls.js";
 import { splitBlocks, imageNote } from "../markdown-blocks.js";
 import { stageImage, fetchImage, STAGE_COUNT } from "../media.js";
@@ -27,7 +27,7 @@ function jump(state, anchor) {
 }
 
 function follow(url, state, env, cx) {
-  const to = resolveLink(env.file, url);
+  const to = resolveLink(env.file, url, env.root);
   if (to.url) cx.open_url(to.url);
   else if (to.file) env.navigate(to.file, cx, to.anchor);
   else if (to.anchor !== undefined) { if (jump(state, to.anchor)) cx.notify(); }
@@ -54,13 +54,14 @@ function loadWeb(state, cx) {
 export default {
   id: "markdown",
   async load(file, env, previous) {
-    const text = await readText(file, env.on), blocks = splitBlocks(text);
+    const { text, cut } = await readLongText(file, env.on);
+    const blocks = splitBlocks(cut ? text.slice(0, 400000) + "\n\n… (file truncated)" : text);
     // A web picture already fetched comes back as it was, not downloaded again on every save.
     const fetched = new Map((previous?.blocks ?? []).filter((b) => b.image?.url && b.image.picture).map((b) => [b.image.url, b.image.picture]));
     let staged = 0;
     for (const block of blocks) {
       if (!block.image) continue;
-      const to = resolveLink(file, block.image.src);
+      const to = resolveLink(file, block.image.src, env.root);
       if (to.url) { block.image.url = to.url; block.image.picture = fetched.get(to.url) ?? null; }
       else if (to.file && !env.on && ++staged > STAGE_COUNT) block.image.failed = `over ${STAGE_COUNT} images in this document`;
       else if (to.file && !env.on) block.image.picture = await stageImage(to.file).catch((e) => { block.image.failed = String(e?.message ?? e); return null; });
@@ -91,7 +92,8 @@ export default {
 
   render(state, env, cx) {
     if (state.raw) return codeView(state.editor);
-    const t = theme(), column = Math.max(120, Math.min(920, env.size.width - (state.contents ? 240 : 0)) - 80);
+    const padding = env.compact ? 14 : 40;
+    const t = theme(), column = Math.max(120, Math.min(920, env.size.width - (state.contents ? 240 : 0)) - padding * 2);
     const colors = mermaidColors(t);
     state.diagrams.beginFrame();
     const start = state.from ? state.blocks.findIndex((b) => b.heading?.slug === state.from) : 0;
@@ -126,7 +128,7 @@ export default {
         const on = h.slug === state.from;
         return div().id(`${state.id}-toc-${h.slug}`).pl(6 + (h.level - 1) * 12).pr(6).py(3).rounded(5).cursor_pointer().truncate()
           .text_color(on ? t.foreground : h.level === 1 ? t.foreground : t.muted).when(on, (d) => d.bg(t.selected)).hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => { state.from = h.slug; cx.notify(); }).child(h.title);
+          .on_click((_e, cx) => { state.from = h.slug; if (env.compact) state.contents = false; cx.notify(); }).child(h.title);
       }));
     const asking = state.blocks.filter((b) => b.image?.url && !b.image.picture && !state.allowed.has(b.image.url)), web = asking.length;
     const document = v_flex().flex_1().h_full().min_w(0).min_h(0)
@@ -140,13 +142,14 @@ export default {
         .on_click((_e, cx) => { state.from = null; cx.notify(); })
         .child(`↑ Showing from “${state.blocks[start].heading.title}” · show the whole document`)))
       .child(v_flex().id(`${state.id}-scroll-${state.from ?? ""}`).flex_1().min_h(0).overflow_y_scrollbar()
-        .child(v_flex().w_full().max_w(920).mx_auto().px(40).pt(28).pb(48).text_size(14.5)
+        .child(v_flex().w_full().max_w(920).mx_auto().px(padding).pt(env.compact ? 12 : 28).pb(48).text_size(env.compact ? 13 : 14.5)
           .children(state.blocks.slice(start).map((b, j) => b.image ? picture(b.image, start + j)
             : b.mermaid !== undefined ? diagram(b.mermaid, start + j)
             // The space a heading gets inside one Markdown view, lost between two.
             : div().when(Boolean(b.heading) && j > 0, (d) => d.pt(16))
               .child(TextView.markdown(`${state.id}-${start + j}`, b.text).selectable().on_link_click((url, cx) => follow(url, state, env, cx)))))));
     if (cx) state.diagrams.pump(cx);
+    if (env.compact && state.contents) return contents.w_full();
     return h_flex().flex_1().min_h(0).when(state.contents, (el) => el.child(contents)).child(document);
   },
 

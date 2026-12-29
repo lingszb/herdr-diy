@@ -105,7 +105,7 @@ function load(cwd, { props, saved, home = "/nonexistent", tree, calls = [], loca
     "SplitTrigger",
   ])
     env[name] = stub;
-  if (tree) env.layout = () => tree;
+  env.layout = () => tree ?? null;
   env.SPIN_MS = 20;
   env.codeSize = () => 14;
   env.TextareaState = {
@@ -676,6 +676,29 @@ const panelTree = ({ hidden = false, active = "changes" } = {}) => ({
   ],
 });
 const SHOW = ["layout.show", { id: "panel" }];
+
+test("hidden Changes defers automatic reads until its stack is shown", async () => {
+  const tree = panelTree({ active: "files" });
+  const { mod, cx, counts } = load(temporary, { tree });
+  let reads = 0;
+  mod.readRepository = async () => { reads++; };
+  mod.refresh(cx, { after: Date.now() });
+  mod.follow(cx);
+  assert.equal(counts.exec, 0);
+  assert.equal(mod.deferredRefresh, true);
+  const panel = tree.children[1];
+  panel.children[0].active = "changes";
+  panel.hidden = true;
+  mod.refresh(cx);
+  assert.equal(reads, 0);
+  panel.hidden = false;
+  mod.renderHeader = mod.renderChanges = () => null;
+  mod.render(cx);
+  mod.render(cx);
+  await cx.settle();
+  assert.equal(reads, 1);
+  assert.equal(mod.deferredRefresh, false);
+});
 const SELECT = ["layout.select", { stack: "panel-body", child: "changes" }];
 
 test("a closed panel opens, selected in its stack", () => {

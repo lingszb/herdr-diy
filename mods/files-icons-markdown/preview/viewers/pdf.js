@@ -62,7 +62,7 @@ export default {
       .text_color(n >= 1 && n <= last ? t.muted : t.dim)
       .when(n >= 1 && n <= last, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => { jump(state, n); cx.notify(); }))
       .child(label);
-    return h_flex().gap(8).items_center().text_size(12)
+    return h_flex().flex_wrap().gap(8).items_center().text_size(12)
       .child(h_flex().gap(2).p(2).rounded(7).bg(t.chrome).items_center()
         .child(step("prev", "‹", page - 1))
         .child(div().min_w(64).text_center().text_color(t.foreground).child(`${page} / ${state.count}`))
